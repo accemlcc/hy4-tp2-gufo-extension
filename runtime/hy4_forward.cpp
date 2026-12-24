@@ -1829,8 +1829,12 @@ WeightRange DecodeWeights(const Tensor& w) {
 
 void Model::ReadAhead(std::uint64_t limit, const Tensor& a,
                       const Tensor* b) const {
+  if (!side_stream_)
+    return;
   const WeightRange ra = DecodeWeights(a);
   const WeightRange rb = b ? DecodeWeights(*b) : WeightRange{};
+  if (ra.bytes == 0 && rb.bytes == 0)
+    return;
   if (hipEventRecord(side_start_, stream_) != hipSuccess ||
       hipStreamWaitEvent(side_stream_, side_start_, 0) != hipSuccess ||
       hy4_read_ahead(ra.data, std::min(ra.bytes, limit), rb.data,
