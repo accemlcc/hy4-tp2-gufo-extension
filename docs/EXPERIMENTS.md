@@ -1937,3 +1937,14 @@ ABBA on Hy4.1 `Q4_K_M` (`B-tree` prompt, 128 tokens, `temperature=0.9`,
 `top_k=40` replies are bit-identical to host sampling; `min_p=0.05` draws from
 the same exact distribution in sorted-logit order (repeatable per seed).
 Retained.
+
+## E89: `GemvQ8_0Rows` token-count specialization and streaming unpack (2026-12-24)
+
+`GemvQ8_0Rows` (`wk_b` and `wv_b`, 2.90 ms/tok across 84 calls/tok) kept
+`float acc[8]` and `float q[32]` in VGPRs even for one-token decode.
+Specializing `GemvQ8_0Rows<kTokCap>` for `nt = 1, 2..4, 5..8` and unpacking
+four int8 weights at a time directly into FMA stayed bit-identical in
+`hy4flash.kernels`, but measured flat in ABBA on Hy4.1 `Q4_K_M`
+(`hy4_eval_probe`, 100 decode tokens after 512-token prompt):
+A1 5.061 s / A2 5.068 s (avg 5.0645 s, 19.75 tok/s) vs B1 5.064 s / B2 5.062 s
+(avg 5.0630 s, 19.75 tok/s, +0.03%). Rejected.
