@@ -1960,3 +1960,16 @@ Verified bit-identical to `hy4_gemv_float(BF16)` + `hy4_route` in
 5.0615 s, 19.76 tok/s) vs B1 5.062 s / B2 5.060 s (avg 5.0610 s, 19.76 tok/s,
 +0.01%); `ReadAhead(routed_down)` already overlaps `Route`'s window on
 `side_stream_`. Rejected.
+
+## E91: Single-pass fused hyper-connection boundary in prefill (2026-12-24)
+
+Fused `HcMixTokens` and `HcApplyNormFast` into one block-per-token kernel
+(`HcBoundaryFused<4, 12>`) that updates `h` in registers (`hv[4][12]`),
+accumulates the `fn` mix projections, and applies the pre-weights and RMSNorm
+without re-reading `h` from DRAM. ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`,
+warm 2,048-token prefill): A1 2.221 s (922.2 tok/s) / A2 2.228 s (919.3 tok/s,
+avg 2.2245 s) vs B1 2.269 s (902.6 tok/s) / B2 2.272 s (901.2 tok/s, avg
+2.2705 s, -2.0% slower). Holding 48 stream floats in registers and reading
+384 KiB of `fn` per token instead of amortizing `fn` across 8 tokens
+(`HcMixTokens<8>`) cost more than the saved `h` re-read, and also changed
+the FP32 reduction order. Rejected.
