@@ -43,7 +43,7 @@
       "providers": [
         "hy4flash"
       ],
-      "help": "DFly2 drafter: its safetensors file or checkpoint directory"
+      "help": "DFly2 or DFly2.1 drafter: its safetensors file or checkpoint directory"
     },
     {
       "name": "--dfly-draft-tokens",

@@ -85,6 +85,12 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E77 | Prefill FP16 activation pipeline (`hy4_swiglu_half`, `hy4_sum_slots_half`) and `hy4_add_rms_norm` | retained |
 | E78 | `DraftBatch` active-row compaction and dynamic multi-session verify-row budget | retained |
 | E79 | Slot-aware DFly2 stopping and adaptive cooldown | retained |
+| E80 | A checkpoint after the system prompt for new conversations | retained |
+| E81 | Drafting the tokens a tool call's grammar forces | retained |
+| E82 | Hy4.1 Flash with DFly2.1, and causal attention in every drafter's block | retained |
+| E83 | Prefill tails of 33 to 64 tokens on the wide kernel | retained |
+| E84 | Gufo's higher prefill attention occupancy and routed-expert LDS layout | rejected |
+| E85 | Screened LM head, weight read-ahead and chained decode launches | not ported |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -1749,3 +1755,95 @@ Single-user (`ns=1`, 192 tokens, `min_accept = 0.45` vs `min_accept_first = 0.30
 All replies stay bit-identical to plain AR (`--passcheck 8`, `--batchcheck 6`
 and `--kl-decode` unchanged). Retained.
 
+## E80: A checkpoint after the system prompt for new conversations (2026-12-24)
+
+Adapted from Gufo #1672: the renderer reports where the system prompt ends, and
+prefill keeps a checkpoint there, so a new conversation with the same system
+prompt and tools reuses it. Time to first token on `sc_4.00bpw`: second
+conversation 1.585 → 0.511 s; from the third on about 0.5 s before and after.
+Retained.
+
+## E81: Drafting the tokens a tool call's grammar forces (2026-12-24)
+
+Adapted from Gufo #2263. Gufo's `TokenizeForcedPrefix` never yields tokens that
+mix letters with JSON punctuation such as `:`, so Hy4's tags
+(`<arg_key:opensource>`) came out split and the model rejected all 106
+proposals traced; tool calls ran 7 to 38% slower. The forced text is now split
+again with Hy4's tokenizer, and the drafter continues from it as a known prefix.
+
+Greedy tool calls on `sc_4.00bpw` with `DFly2-B6`, decode tok/s, identical
+replies (one run per request after the change):
+
+| request | before | forced tokens | with E82's causal block |
+| --- | ---: | ---: | ---: |
+| one event | 29.9 | 41.5 | 47.1 |
+| three events | 28.1 | 42.8 | 45.9 |
+| write a file | 35.5 | 40.1 | 41.9 |
+| shell command | 25.0 | 36.1 | 36.5 |
+
+Retained.
+
+## E82: Hy4.1 Flash with DFly2.1 (2026-12-24)
+
+Hy4.1 Flash keeps the architecture, tensor names and shapes, so the text model
+and vision tower needed no change. Its DFly2.1 drafter does: slot k predicts
+token k + 1 after the anchor, the hidden-state fusion enters slots 0 to 2
+through their own gates, and a low-rank correction with a scale per slot
+adjusts the logits and feeds the confidence head.
+
+vLLM and AngelSpec's plugin run the block's attention causally for DFly2.0 too.
+All drafters now do, and a pass computes only the slots it needs. Six prompts
+on `sc_4.00bpw`, drafts accepted per round: `DFly2-B6` 1.753 → 1.782,
+`tencent-dfly2` 1.418 → 1.574; speed changed within noise.
+
+AngelSlim Hy4.1 `Q4_K_M`, one greedy run per request, decode tok/s. All replies
+(text and tool calls) are the same with and without the drafter:
+
+| request | no drafter | DFly2.1 |
+| --- | ---: | ---: |
+| tool call: one event | 32.3 | 65.3 |
+| tool call: three events | 32.2 | 63.1 |
+| tool call: write a file | 20.5 | 36.6 |
+| tool call: shell command | 42.9 | 57.1 |
+| B-tree explanation | 19.6 | 25.5 |
+| Python LRU cache | 19.6 | 39.1 |
+| Italian story | 19.6 | 20.2 |
+| thinking | 22.1 | 37.9 |
+
+Without a drafter, forced tokens and prompt lookup still draft, hence more than
+19.6. At the default sampling (temperature 0.9, two seeds) DFly2.1 gives 48.5
+tok/s on the tool calls and 25.9 on the three writing prompts. Retained.
+
+## E83: Prefill tails of 33 to 64 tokens on the wide kernel (2026-12-24)
+
+E69's narrow kernel with four token tiles spills registers and lost to the
+128-token kernel it replaced. `hy4_dense_bench`, all shapes, at 40 and 64
+tokens: Q4_K 3.05 / 3.57 → 0.83 / 0.98 ms, Q6_K 3.73 / 4.18 → 1.07 / 1.22 ms,
+Q8_0 3.68 / 4.13 → 1.22 / 1.32 ms, outputs bit-identical. Up to 32 tokens the
+two-tile kernel stays: it is faster on Q6_K and Q8_0, slightly slower on Q4_K.
+Retained.
+
+## E84: Gufo's prefill attention occupancy and routed-expert layout (2026-12-24)
+
+- **Occupancy (#2126):** the 64-query kernel on sliding-window layers went from
+  11.8 to about 14.1 ms: it needs eight waves to fit two blocks, and then
+  spills 57 to 66 registers. Indexer layers did not change. Rejected.
+- **LDS layout (#2138):** bit-identical, and no gain on Hy4.1 `Q4_K_M` prompts
+  (six per size and build, alternating servers): 804 → 801 tok/s at about 1,670
+  tokens, 918 → 925 at about 6,640, where one slow request in the first server
+  makes the difference. Rejected.
+
+## E85: Screened LM head, read-ahead and chained launches (2026-12-24)
+
+None of these was built for Hy4.
+
+- **Screened head (Gufo #2366):** Hy4.1's BF16 head takes 3.07 ms for one token
+  and 3.21 ms for eight, about 6% of a one-token step. The screen finds the top
+  rows exactly, but Hy4's default sampling (temperature 0.9, top-p 1) draws
+  from every row, so only greedy requests could use it.
+- **Chained launches (Gufo #2137):** cover one-token passes only, while drafted
+  passes verify several. On DeepSeek V4.1 the `gufo bench` gain was within its
+  spread (20.10 ± 0.21 → 20.24 ± 0.18 tok/s, with three other changes).
+- **Weight read-ahead (part of #2366):** DeepSeek V4.1, whose expert kernels
+  Hy4's derive from, decoded 5 to 6% slower with it, as its routed experts
+  already saturate memory. Not measured on Hy4.

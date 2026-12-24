@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+Built on upstream Gufo `b6f963cf` (API 0.3.138); needs extension API 0.3.93 or
+later.
+
+- **Hy4.1 Flash:** loads and serves (tested with the AngelSlim `Q4_K_M`: chat,
+  reasoning, tool calls and images), with its DFly2.1 drafter through
+  `--dfly-model`: 19.6 tok/s alone, 20 to 39 with the drafter on prose and code
+  and 37 to 65 on tool calls, with identical greedy replies (E82).
+- **Tool calls:** the tokens a call's grammar forces are drafted; four requests
+  on EXL3 4 bpw with `DFly2-B6` decode 18 to 63% faster (E81, E82).
+- **New conversations** reuse a checkpoint after the system prompt: the second
+  one's first token arrives in 0.51 s instead of 1.59 s (E80).
+- **Drafting:** attention within the drafted block is causal, as in vLLM, and
+  slightly more drafts are accepted (E82).
+- **Prefill:** the dense products of 33- to 64-token tails run 3 to 4 times
+  faster on GGUF models (E83).
+- **Tokenizer:** non-ASCII symbols, digits and marks split as in Tencent's
+  `tokenizer.json`.
+
 ## 0.5.0 (2026-12-10)
 
 Built on upstream Gufo `4d83997a` (API 0.3.84); needs extension API 0.3.43 or

@@ -1,7 +1,8 @@
 # Hy4 Flash for Gufo
 
 An experimental Gufo source extension for Tencent's
-[Hy4 Flash](https://huggingface.co/tencent/Hy4-flash) (`hy_v4_flash`) on
+[Hy4 Flash](https://huggingface.co/tencent/Hy4-flash) and
+[Hy4.1 Flash](https://huggingface.co/tencent/Hy4.1-flash) (`hy_v4_flash`) on
 Linux x86-64 / Strix Halo `gfx1151`.
 
 **Status:** experimental. `gufo serve llm` serves chat, tool calls, reasoning,
@@ -30,6 +31,14 @@ or the stronger [AngelSlim Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/
 (3 MoE layers + attentive correction, block size 6, auto-detected at load and
 quantized on GPU to 2.0 GiB resident). The vision tower is the Xylolabs
 repository's `mmproj-Hy4-flash-BF16.gguf`.
+
+Hy4.1 Flash has the same architecture with retrained weights. The
+[AngelSlim Q4_K_M](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) is the
+build tested here, with the DFly2.1 drafter from Tencent's checkpoint
+(`model-00132-of-00132.safetensors`, 0.84 GiB resident) and
+`mmproj-Hy4.1-flash-BF16.gguf` from the Xylolabs repository. It decodes at 19.6
+tok/s, and with DFly2.1 at 20 to 39 tok/s on prose and code and 37 to 65 on
+tool calls. Use each drafter with the model version it was trained for.
 
 EXL3 safetensors checkpoints (such as
 [turboderp/Hy4-flash-exl3](https://huggingface.co/turboderp/Hy4-flash-exl3)
@@ -95,6 +104,11 @@ gufo serve llm -m Hy4-flash-Q4_K_M-00001-of-00002.gguf \
   --mmproj mmproj-Hy4-flash-BF16.gguf \
   --dfly-model /path/to/dfly2-b6         # optional: DFly2-B6 or tencent-dfly2
 
+# Hy4.1 Flash with its DFly2.1 drafter:
+gufo serve llm -m Hy4.1-flash-Q4_K_M-00001-of-00002.gguf \
+  --mmproj mmproj-Hy4.1-flash-BF16.gguf \
+  --dfly-model /path/to/hy4.1-flash-dfly21
+
 # Or with an EXL3 safetensors checkpoint directory:
 gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
   --mmproj mmproj-Hy4-flash-BF16.gguf \
@@ -105,7 +119,7 @@ The second GGUF shard (the Engram table) must sit beside the first (or
 `ngram_embedding.safetensors` inside an EXL3 directory). Without
 `--context` a session holds 32,768 tokens; the model's full 1,048,576 tokens
 fit on a 128 GB Strix Halo beside DFly2 and vision. `--dfly-model` takes the drafter's
-safetensors file or the directory holding it. With `tencent-dfly2`, it drafts until its
+safetensors file or the directory holding it. With `tencent-dfly2` or DFly2.1, it drafts until its
 confidence head predicts acceptance below 0.45, up to 7 tokens; with `DFly2-B6`
 (no confidence head), it adapts the draft length up to 5 tokens from recent
 acceptance. `--dfly-draft-tokens` (clamped to the drafter's block size minus 1)

@@ -30,3 +30,6 @@ The model's reference implementations, which nothing here copies:
 - Tencent's DFly2 release and [AngelSpec](https://github.com/Tencent/AngelSpec)
   (`Hy4-flash-DFly2-B6`): the drafters' configuration, MoE FFN, and attentive
   correction reference.
+- vLLM (`hy_v4/nvidia/dfly.py`, `common/dfly_speculator.py`) and SGLang PR
+  61121: DFly2.1's anchor-aligned slots, per-slot gates, scaled logit
+  correction and confidence input, and causal attention within the block.
