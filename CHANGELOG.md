@@ -1,9 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (unreleased)
 
-Built on upstream Gufo `b6f963cf` (API 0.3.138); needs extension API 0.3.93 or
-later.
+Built on Gufo v0.45.0; needs extension API 0.3.93 or later.
 
 - **Hy4.1 Flash:** loads and serves (tested with the AngelSlim `Q4_K_M`: chat,
   reasoning, tool calls and images), with its DFly2.1 drafter through
@@ -19,13 +18,24 @@ later.
   less time per token on Hy4.1 `Q4_K_M`, 1 to 2% on EXL3 4 bpw (E86).
 - **Screened LM head** for BF16 heads (the AngelSlim GGUFs): greedy and sampled
   decoding is about 5% faster without a drafter and 2 to 5% with DFly2.1, for
-  116 MB more memory. Greedy replies are unchanged; a fixed seed stays
-  repeatable but gives another reply than before. `HY4_HEAD_SCREEN=0` restores
-  the full head and its seeded replies (E87).
-- **Prefill:** the dense products of 33- to 64-token tails run 3 to 4 times
-  faster on GGUF models (E83).
+  116 MB more memory, also with `top_k`, `top_p` and `min_p` (E88). Greedy
+  replies are unchanged; a fixed seed stays repeatable but gives another reply
+  than before. `HY4_HEAD_SCREEN=0` restores the full head and its seeded
+  replies (E87).
+- **DFly2.1 drafting:** drafts take 27% less time (6.75 to 4.93 ms), from one
+  pass over the LM head's frequent rows per round, `Q4_K` gate and output
+  projections (121 MiB less memory) and faster `Q8_0` products; decoding is
+  2.5% faster over tool calls, code and long contexts (E99, E101, E102).
+- **Copying numbered files:** prompt lookup ignores the line numbers of
+  `cat -n` and file-read tools: 5% faster on an edit of a numbered file (E104).
+- **Prefill:** `pp2048` and `pp4096` are 1.5% faster on GGUF models (E95), and
+  the dense products of 33- to 64-token tails run 3 to 4 times faster (E83).
 - **Tokenizer:** non-ASCII symbols, digits and marks split as in Tencent's
   `tokenizer.json`.
+- **Fixed:** tokens a grammar forces are kept when drafting is skipped or
+  capped.
+- **Documentation:** one benchmark card per model, with the settings Gufo's
+  registry asks for; the README lists the tested builds and drafters.
 
 ## 0.5.0 (2026-12-10)
 

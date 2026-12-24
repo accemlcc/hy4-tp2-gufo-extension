@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "hy4flash",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "api_version": ">= 0.3.93",
   "entry": "hy4flash_register",
   "registration_target": "gufo_hy4flash",
@@ -19,7 +19,8 @@
         "safetensors:HYV4FlashForConditionalGeneration"
       ],
       "model_ids": [
-        "Hy4 Flash"
+        "Hy4 Flash",
+        "Hy4.1 Flash"
       ],
       "speculative": [
         "dfly"

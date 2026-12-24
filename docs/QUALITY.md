@@ -1,7 +1,8 @@
 # Quality
 
-Evidence that the engine computes what the reference computes, on the
-Xylolabs Q4_K_M GGUF. How each gate was chosen is in
+Evidence that the engine computes what the reference computes. Unless a section
+says otherwise, it was measured on Hy4 Flash with the Xylolabs Q4_K_M GGUF;
+Hy4.1 Flash has the same architecture and runs the same code. How each gate was chosen is in
 [PLAN.md](PLAN.md#correctness-oracle).
 
 ## Text: KL against llama.cpp (2026-11-19)
@@ -160,7 +161,7 @@ from the first layer on (KL 0.006, 2% of greedy tokens flipped;
 
 ## Functional suites
 
-Gufo's suites at the pin (`0a473ebf`) against `gufo serve` of this build,
+Gufo's suites at `0a473ebf` (November 2026) against `gufo serve` of this build,
 with DFly2 and the vision sidecar:
 
 | suite | result |
