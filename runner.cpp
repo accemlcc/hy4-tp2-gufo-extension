@@ -1183,7 +1183,14 @@ private:
     const bool plain = cfg.temperature > 0.0f && cfg.top_k == 0 &&
                        cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
                        !cfg.penalties_enabled();
-    if (!plain)
+    const bool screened_top_k = cfg.temperature > 0.0f && cfg.top_k > 0 &&
+                                cfg.top_k <= 256 && cfg.min_keep <= 256 &&
+                                !cfg.penalties_enabled();
+    const bool screened_min_p = cfg.temperature > 0.0f && cfg.top_k == 0 &&
+                                cfg.min_p > 0.0f && cfg.min_p < 1.0f &&
+                                cfg.top_p >= 1.0f && cfg.min_keep <= 1 &&
+                                !cfg.penalties_enabled();
+    if (!plain && !screened_top_k && !screened_min_p)
       return false;
     std::shared_ptr<const sampling::TokenBitmask> mask;
     if (sampler.NeedsConstraintMask()) {
@@ -1195,10 +1202,13 @@ private:
     const std::uint32_t* words = mask ? mask->words.data() : nullptr;
     const std::uint32_t nwords =
         mask ? static_cast<std::uint32_t>(mask->words.size()) : 0;
-    const bool ok = row ? session.DeviceSample(*row, words, nwords,
-                                               cfg.temperature, u, out_token)
-                        : session.DeviceSampleLast(
-                              words, nwords, cfg.temperature, u, out_token);
+    const bool ok =
+        row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
+                                   out_token, cfg.top_k, cfg.top_p, cfg.min_p,
+                                   cfg.min_keep)
+            : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
+                                       out_token, cfg.top_k, cfg.top_p,
+                                       cfg.min_p, cfg.min_keep);
     if (ok)
       return true;
     sampler.RestoreDrawState(saved);

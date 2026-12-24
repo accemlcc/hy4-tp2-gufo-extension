@@ -296,11 +296,14 @@ public:
   /// is degenerate, in which case the caller falls back to host logits.
   [[nodiscard]] bool DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                                   std::uint32_t mask_words, float temperature,
-                                  double u, std::int32_t* token) const;
-  [[nodiscard]] bool DeviceSampleLast(const std::uint32_t* mask,
-                                      std::uint32_t mask_words,
-                                      float temperature, double u,
-                                      std::int32_t* token) const;
+                                  double u, std::int32_t* token,
+                                  std::int32_t top_k = 0, float top_p = 1.0f,
+                                  float min_p = 0.0f,
+                                  std::int32_t min_keep = 1) const;
+  [[nodiscard]] bool DeviceSampleLast(
+      const std::uint32_t* mask, std::uint32_t mask_words, float temperature,
+      double u, std::int32_t* token, std::int32_t top_k = 0, float top_p = 1.0f,
+      float min_p = 0.0f, std::int32_t min_keep = 1) const;
   /// Step for prompt tokens (Evaluate's `prompt`).
   [[nodiscard]] bool Prompt(std::span<const std::int32_t> tokens,
                             std::string* error) {

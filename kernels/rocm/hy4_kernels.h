@@ -605,6 +605,15 @@ int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
                     uint32_t first, uint32_t n, const uint32_t* mask,
                     float temperature, uint64_t seed, void* scratch,
                     int32_t* out, hipStream_t stream);
+/* Filtered draw from screened input `row_idx` using uniform `u` in [0, 1).
+ * Supports top_k (1..256, with optional top_p and min_p) and min_p alone
+ * (top_k == 0, top_p >= 1, min_keep <= 1). Writes the chosen row to `*out`,
+ * or -1 when no row qualifies or too many rows survive the bound. */
+int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
+                             uint32_t row_idx, const uint32_t* mask,
+                             float temperature, int32_t top_k, float top_p,
+                             float min_p, int32_t min_keep, double u,
+                             void* scratch, int32_t* out, hipStream_t stream);
 /* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
  * with 0 bytes) and discards them, so that they are in the last-level cache
  * when a later kernel needs them. */

@@ -1910,3 +1910,30 @@ Hy4.1 `Q4_K_M` through `gufo serve`, decode tok/s, screen off and on:
 Greedy replies are identical. At the default sampling, requests whose replies
 stayed the same gained 2 to 3%. F16 heads (Xylolabs) are not screened, and EXL3
 heads cannot be: their rows do not decode one by one. Retained.
+
+## E88: Screened LM head for `top_k`, `top_k + top_p`, and `min_p` (2026-12-24)
+
+`TryDeviceSample` previously fell back to `EnsureLogits` (full 742 MB BF16 head
+plus host download) whenever `top_k > 0`, `top_p < 1`, or `min_p > 0`. Added
+`hy4_head_sample_filtered` (`hy4_head_screen.hip.cpp`), which nominates exact
+logits from the 128 shards to bound the `top_k`-th logit (for `top_k <= 256`,
+with optional `top_p` and `min_p`) or `max + T * ln(min_p)` (for `min_p` alone),
+rescores only rows whose sketch bound reaches that cutoff (up to 4,096
+candidates, falling back to host logits if exceeded), and runs Gufo's
+`top_k -> top_p -> min_p` filter and uniform draw on device. Verified exact
+against a double-precision reference in `TestHeadScreen` (40 masked and unmasked
+cases).
+
+ABBA on Hy4.1 `Q4_K_M` (`B-tree` prompt, 128 tokens, `temperature=0.9`,
+`seed=42`, decode tok/s):
+
+| case | mode | A1 | A2 | A avg | B1 | B2 | B avg | delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `top_k=40` | no drafter | 19.68 | 19.67 | 19.67 | 20.18 | 20.18 | 20.18 | +2.57% |
+| `top_k=40, top_p=0.95` | no drafter | 19.71 | 19.70 | 19.70 | 20.23 | 20.21 | 20.22 | +2.61% |
+| `min_p=0.05` | no drafter | 19.65 | 19.63 | 19.64 | 20.91 | 20.94 | 20.92 | +6.54% |
+| `top_k=40` | DFly2.1 | 22.28 | 22.28 | 22.28 | 22.59 | 22.59 | 22.59 | +1.41% |
+
+`top_k=40` replies are bit-identical to host sampling; `min_p=0.05` draws from
+the same exact distribution in sorted-logit order (repeatable per seed).
+Retained.

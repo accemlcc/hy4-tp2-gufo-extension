@@ -846,9 +846,14 @@ std::vector<float>& Session::LastLogits() {
 
 bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                            std::uint32_t mask_words, float temperature,
-                           double u, std::int32_t* token) const {
+                           double u, std::int32_t* token, std::int32_t top_k,
+                           float top_p, float min_p,
+                           std::int32_t min_keep) const {
   if (!model_ || !token || logits_count_ == 0 || row >= logits_count_ ||
       logits_gen_ != model_->logits_gen_)
+    return false;
+  const bool filtered = top_k > 0 || top_p < 1.0f || min_p > 0.0f;
+  if (filtered && !model_->head_.sketch)
     return false;
   const std::uint32_t vocab = model_->config_.n_vocab;
   const std::uint32_t expected_words = (vocab + 31) / 32;
@@ -870,15 +875,22 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
     }
   }
   if (const auto& head = model_->head_; head.sketch) {
-    // The largest logit plus Gumbel noise is a draw from the softmax; `u`
-    // seeds the noise.
     std::int32_t drawn = -1;
-    if (hy4_head_select(
-            static_cast<const std::uint16_t*>(model_->weights_.output.data),
-            vocab, head.x, logits_row0_ + row, 1,
-            mask ? model_->sample_mask_ : nullptr, temperature,
-            std::bit_cast<std::uint64_t>(u), head.scratch, model_->argmax_dev_,
-            st) != 0 ||
+    const int rc =
+        filtered ? hy4_head_sample_filtered(
+                       static_cast<const std::uint16_t*>(
+                           model_->weights_.output.data),
+                       vocab, head.x, logits_row0_ + row,
+                       mask ? model_->sample_mask_ : nullptr, temperature,
+                       top_k, top_p, min_p, min_keep, u, head.scratch,
+                       model_->argmax_dev_, st)
+                 : hy4_head_select(static_cast<const std::uint16_t*>(
+                                       model_->weights_.output.data),
+                                   vocab, head.x, logits_row0_ + row, 1,
+                                   mask ? model_->sample_mask_ : nullptr,
+                                   temperature, std::bit_cast<std::uint64_t>(u),
+                                   head.scratch, model_->argmax_dev_, st);
+    if (rc != 0 ||
         hipMemcpyAsync(model_->argmax_host_, model_->argmax_dev_,
                        sizeof(std::int32_t), hipMemcpyDeviceToHost,
                        st) != hipSuccess ||
@@ -907,8 +919,11 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
 
 bool Session::DeviceSampleLast(const std::uint32_t* mask,
                                std::uint32_t mask_words, float temperature,
-                               double u, std::int32_t* token) const {
-  return DeviceSample(last_row_, mask, mask_words, temperature, u, token);
+                               double u, std::int32_t* token,
+                               std::int32_t top_k, float top_p, float min_p,
+                               std::int32_t min_keep) const {
+  return DeviceSample(last_row_, mask, mask_words, temperature, u, token, top_k,
+                      top_p, min_p, min_keep);
 }
 
 void Session::Reset() {

@@ -2914,6 +2914,81 @@ void TestHeadScreen() {
                          nullptr) == 0 &&
              Host(dout, 1)[0] == -1,
          "head select empty mask");
+
+  // Filtered sampling (top_k, top_k+top_p, min_p, combined) against exact ref.
+  auto ref_filtered = [&](uint32_t row_t, bool masked, float temperature,
+                          int32_t top_k, float top_p, float min_p, double u) {
+    std::vector<std::pair<double, int32_t>> cand;
+    for (uint32_t i = 0; i < rows; ++i) {
+      if (masked && !((mask[i / 32] >> (i % 32)) & 1u))
+        continue;
+      cand.push_back({y[row_t * rows + i], static_cast<int32_t>(i)});
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    if (top_k > 0 && static_cast<size_t>(top_k) < cand.size())
+      cand.resize(static_cast<size_t>(top_k));
+    const double mx = cand[0].first;
+    const double inv_t = 1.0 / temperature;
+    if (top_p < 1.0f && cand.size() > 1) {
+      double sum = 0.0;
+      for (const auto& c : cand)
+        sum += std::exp((c.first - mx) * inv_t);
+      double cum = 0.0;
+      size_t keep = 0;
+      while (keep < cand.size()) {
+        cum += std::exp((cand[keep].first - mx) * inv_t);
+        ++keep;
+        if (cum >= top_p * sum)
+          break;
+      }
+      cand.resize(keep);
+    }
+    if (min_p > 0.0f && cand.size() > 1) {
+      const double thr = temperature * std::log(static_cast<double>(min_p));
+      size_t keep = 0;
+      while (keep < cand.size() && cand[keep].first - mx >= thr)
+        ++keep;
+      cand.resize(std::max<size_t>(1, keep));
+    }
+    double total = 0.0;
+    for (const auto& c : cand)
+      total += std::exp((c.first - mx) * inv_t);
+    double acc = 0.0;
+    for (const auto& c : cand) {
+      acc += std::exp((c.first - mx) * inv_t);
+      if (acc >= u * total)
+        return c.second;
+    }
+    return cand.back().second;
+  };
+  struct FilterCase {
+    int32_t top_k;
+    float top_p;
+    float min_p;
+  };
+  const FilterCase fcases[] = {
+      {40, 1.0f, 0.0f},
+      {40, 0.9f, 0.0f},
+      {0, 1.0f, 0.05f},
+      {64, 0.95f, 0.05f},
+  };
+  for (const auto& fc : fcases) {
+    for (const bool masked : {false, true}) {
+      for (const double u : {0.0, 0.13, 0.47, 0.89, 0.999}) {
+        Expect(hy4_head_sample_filtered(
+                   dw, rows, dx, 3, masked ? dmask : nullptr, 0.9f, fc.top_k,
+                   fc.top_p, fc.min_p, 1, u, scratch, dout, nullptr) == 0,
+               "head sample filtered status");
+        const int32_t got = Host(dout, 1)[0];
+        const int32_t want =
+            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, u);
+        Expect(got == want, "head sample filtered exact match");
+      }
+    }
+  }
+
   w[123] = 0x7f80;  // infinity
   Expect(hy4_head_sketch(Device(w), rows, sketch, nullptr) != 0,
          "head sketch refuses infinite weights");

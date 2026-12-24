@@ -71,12 +71,18 @@ struct Shard {
   int32_t row;
 };
 
-// The scratch: the prepared inputs, two sets of shards and the bounds.
+// The scratch: the prepared inputs, two sets of shards, filtered-sampling
+// scratch, and the bounds.
 constexpr uint32_t kShards = 128;
+constexpr uint32_t kMaxFilterCand = 4096;
 struct Scratch {
   InputBlock input[HY4_HEAD_SCREEN_TOKENS][kColBlocks];
   Shard nominee[HY4_HEAD_SCREEN_TOKENS][kShards];
   Shard best[HY4_HEAD_SCREEN_TOKENS][kShards];
+  Shard filter_nom[2 * kShards];
+  Shard filter_cand[kMaxFilterCand];
+  uint32_t filter_count;
+  float filter_threshold;
 };
 __device__ __host__ __forceinline__ float* Bounds(Scratch* s) {
   return reinterpret_cast<float*>(s + 1);
@@ -398,6 +404,227 @@ __global__ void __launch_bounds__(kThreads)
     out[blockIdx.x] = e[0].row;
 }
 
+// Bitonic sort of N power-of-two Shards in shared memory, best first (Better).
+template<uint32_t kN>
+__device__ __forceinline__ void BitonicSort(Shard* a) {
+  for (uint32_t k = 2; k <= kN; k <<= 1) {
+    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+      for (uint32_t i = threadIdx.x; i < kN; i += kThreads) {
+        const uint32_t ixj = i ^ j;
+        if (ixj > i) {
+          const bool asc = (i & k) == 0;
+          const bool swap = asc ? Better(a[ixj], a[i]) : Better(a[i], a[ixj]);
+          if (swap) {
+            const Shard tmp = a[i];
+            a[i] = a[ixj];
+            a[ixj] = tmp;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+// Block b: nominates the top 1 (when two == 0) or top 2 (when two == 1) rows
+// by upper bound in shard b and scores them with ExactLogit.
+__global__ void __launch_bounds__(kThreads)
+    FilterNominateKernel(const uint16_t* __restrict__ w,
+                         const float* __restrict__ x, uint32_t rows, uint32_t t,
+                         const uint32_t* __restrict__ mask, int two,
+                         Scratch* __restrict__ s) {
+  __shared__ Shard e[kThreads];
+  __shared__ float part[kExactWaves];
+  const float* bounds = Bounds(s) + (uint64_t)t * rows;
+  Shard best1{0.0f, -1}, best2{0.0f, -1};
+  for (uint32_t i = blockIdx.x + threadIdx.x * kShards; i < rows;
+       i += kThreads * kShards) {
+    if (!Allowed(mask, i))
+      continue;
+    const float v = bounds[i];
+    if (!isfinite(v))
+      continue;
+    const Shard c{v, (int32_t)i};
+    if (Better(c, best1)) {
+      best2 = best1;
+      best1 = c;
+    } else if (two && Better(c, best2)) {
+      best2 = c;
+    }
+  }
+  e[threadIdx.x] = best1;
+  Tournament(e);
+  const int32_t row1 = e[0].row;
+  Shard out1{0.0f, -1};
+  if (row1 >= 0) {
+    out1.score = ExactLogit(w, x + (uint64_t)t * kCols, row1, part);
+    out1.row = isfinite(out1.score) ? row1 : -1;
+  }
+  if (!two) {
+    if (threadIdx.x == 0)
+      s->filter_nom[blockIdx.x] = out1;
+    return;
+  }
+  // Second best in shard: replace the winning thread's best1 with its best2.
+  e[threadIdx.x] = (best1.row == row1) ? best2 : best1;
+  Tournament(e);
+  const int32_t row2 = e[0].row;
+  Shard out2{0.0f, -1};
+  if (row2 >= 0) {
+    out2.score = ExactLogit(w, x + (uint64_t)t * kCols, row2, part);
+    out2.row = isfinite(out2.score) ? row2 : -1;
+  }
+  if (threadIdx.x == 0) {
+    s->filter_nom[2 * blockIdx.x] = out1;
+    s->filter_nom[2 * blockIdx.x + 1] = out2;
+  }
+}
+
+// Single block: computes the lower-bound cutoff from nominated exact logits.
+__global__ void __launch_bounds__(kThreads)
+    FilterThresholdKernel(int32_t top_k, int32_t min_keep, float temperature,
+                          float min_p, Scratch* __restrict__ s) {
+  __shared__ Shard a[2 * kShards];
+  if (threadIdx.x == 0)
+    s->filter_count = 0;
+  if (top_k > 0) {
+    a[threadIdx.x] = s->filter_nom[threadIdx.x];
+    __syncthreads();
+    BitonicSort<2 * kShards>(a);
+    if (threadIdx.x == 0) {
+      const uint32_t keep = (uint32_t)(top_k > min_keep ? top_k : min_keep);
+      const Shard kth = a[keep - 1];
+      s->filter_threshold = kth.row < 0
+                                ? -INFINITY
+                                : kth.score - 1e-5f * (1.0f + fabsf(kth.score));
+    }
+  } else {
+    a[threadIdx.x] =
+        threadIdx.x < kShards ? s->filter_nom[threadIdx.x] : Shard{0.0f, -1};
+    Tournament(a);
+    if (threadIdx.x == 0) {
+      const Shard top = a[0];
+      s->filter_threshold = top.row < 0
+                                ? -INFINITY
+                                : top.score + temperature * logf(min_p) -
+                                      1e-5f * (1.0f + fabsf(top.score));
+    }
+  }
+}
+
+// Block b: scores every allowed row in shard b whose bound >= threshold and
+// appends finite exact logits to s->filter_cand.
+__global__ void __launch_bounds__(kThreads)
+    FilterRescoreKernel(const uint16_t* __restrict__ w,
+                        const float* __restrict__ x, uint32_t rows, uint32_t t,
+                        const uint32_t* __restrict__ mask,
+                        Scratch* __restrict__ s) {
+  __shared__ float part[kExactWaves];
+  __shared__ uint32_t count;
+  __shared__ uint16_t list[HY4_HEAD_SCREEN_MAX_ROWS / kShards];
+  const float* bounds = Bounds(s) + (uint64_t)t * rows;
+  const float threshold = s->filter_threshold;
+  if (threadIdx.x == 0)
+    count = 0;
+  __syncthreads();
+  for (uint32_t k = threadIdx.x; blockIdx.x + k * kShards < rows;
+       k += kThreads) {
+    const uint32_t i = blockIdx.x + k * kShards;
+    if (!Allowed(mask, i))
+      continue;
+    if (!(bounds[i] < threshold))
+      list[atomicAdd(&count, 1u)] = (uint16_t)k;
+  }
+  __syncthreads();
+  const uint32_t n = count;
+  for (uint32_t j = 0; j < n; ++j) {
+    const uint32_t row = blockIdx.x + list[j] * kShards;
+    const float score = ExactLogit(w, x + (uint64_t)t * kCols, row, part);
+    if (threadIdx.x == 0 && isfinite(score)) {
+      const uint32_t dst = atomicAdd(&s->filter_count, 1u);
+      if (dst < kMaxFilterCand)
+        s->filter_cand[dst] = Shard{score, (int32_t)row};
+    }
+  }
+}
+
+// Single block: sorts the surviving candidates, applies top_k -> top_p -> min_p
+// in Gufo's order, and draws with uniform u in [0, 1).
+__global__ void __launch_bounds__(kThreads)
+    FilterFinishKernel(float temperature, int32_t top_k, float top_p,
+                       float min_p, int32_t min_keep, double u,
+                       const Scratch* __restrict__ s,
+                       int32_t* __restrict__ out) {
+  __shared__ Shard a[kMaxFilterCand];
+  const uint32_t n = s->filter_count;
+  if (n == 0 || n > kMaxFilterCand) {
+    if (threadIdx.x == 0)
+      *out = -1;
+    return;
+  }
+  for (uint32_t i = threadIdx.x; i < kMaxFilterCand; i += kThreads)
+    a[i] = i < n ? s->filter_cand[i] : Shard{0.0f, -1};
+  __syncthreads();
+  BitonicSort<kMaxFilterCand>(a);
+  if (threadIdx.x != 0)
+    return;
+  const uint32_t min_k = min_keep > 1 ? (uint32_t)min_keep : 1u;
+  uint32_t keep = n;
+  const uint32_t floor_k = min_k < keep ? min_k : keep;
+  if (top_k > 0) {
+    const uint32_t tk = (uint32_t)top_k > floor_k ? (uint32_t)top_k : floor_k;
+    if (tk < keep)
+      keep = tk;
+  }
+  const double inv_t = 1.0 / (double)temperature;
+  const double mx = (double)a[0].score;
+  if (top_p < 1.0f && keep > 1) {
+    double sum = 0.0;
+    for (uint32_t i = 0; i < keep; ++i)
+      sum += exp(((double)a[i].score - mx) * inv_t);
+    if (!(sum > 0.0) || !isfinite(sum)) {
+      *out = -1;
+      return;
+    }
+    const double target = (double)top_p * sum;
+    double cum = 0.0;
+    uint32_t tp_keep = 0;
+    while (tp_keep < keep) {
+      cum += exp(((double)a[tp_keep].score - mx) * inv_t);
+      ++tp_keep;
+      if (tp_keep >= floor_k && cum >= target)
+        break;
+    }
+    keep = tp_keep;
+  }
+  if (min_p > 0.0f && keep > 1) {
+    const double thr = (double)temperature * log((double)min_p);
+    uint32_t mp_keep = 0;
+    while (mp_keep < keep && (double)a[mp_keep].score - mx >= thr)
+      ++mp_keep;
+    const uint32_t mp_floor = min_k < keep ? min_k : keep;
+    keep = mp_keep > mp_floor ? mp_keep : mp_floor;
+  }
+  double total = 0.0;
+  for (uint32_t i = 0; i < keep; ++i)
+    total += exp(((double)a[i].score - mx) * inv_t);
+  if (!(total > 0.0) || !isfinite(total)) {
+    *out = -1;
+    return;
+  }
+  const double draw = u * total;
+  double acc = 0.0;
+  int32_t chosen = a[keep - 1].row;
+  for (uint32_t i = 0; i < keep; ++i) {
+    acc += exp(((double)a[i].score - mx) * inv_t);
+    if (acc >= draw) {
+      chosen = a[i].row;
+      break;
+    }
+  }
+  *out = chosen;
+}
+
 int Status() {
   const hipError_t err = hipGetLastError();
   if (err == hipSuccess)
@@ -481,6 +708,34 @@ int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
   RescoreKernel<<<grid, kThreads, 0, stream>>>(w, x, rows, first, mask,
                                                temperature, seed, s);
   FinishKernel<<<n, kThreads, 0, stream>>>(first, s, out);
+  return Status();
+}
+
+int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
+                             uint32_t row_idx, const uint32_t* mask,
+                             float temperature, int32_t top_k, float top_p,
+                             float min_p, int32_t min_keep, double u,
+                             void* scratch, int32_t* out, hipStream_t stream) {
+  if (!w || !x || !scratch || !out || !Fits(rows) ||
+      row_idx >= HY4_HEAD_SCREEN_TOKENS || !(temperature > 0.0f) ||
+      !(u >= 0.0 && u < 1.0))
+    return 1;
+  const int32_t eff_keep = min_keep > 1 ? min_keep : 1;
+  const bool by_top_k = top_k > 0 && top_k <= (int32_t)(2 * kShards) &&
+                        eff_keep <= (int32_t)(2 * kShards);
+  const bool by_min_p = top_k == 0 && min_p > 0.0f && min_p < 1.0f &&
+                        top_p >= 1.0f && eff_keep <= 1;
+  if (!by_top_k && !by_min_p)
+    return 1;
+  auto* s = static_cast<Scratch*>(scratch);
+  FilterNominateKernel<<<kShards, kThreads, 0, stream>>>(
+      w, x, rows, row_idx, mask, by_top_k ? 1 : 0, s);
+  FilterThresholdKernel<<<1, kThreads, 0, stream>>>(
+      by_top_k ? top_k : 0, eff_keep, temperature, min_p, s);
+  FilterRescoreKernel<<<kShards, kThreads, 0, stream>>>(w, x, rows, row_idx,
+                                                        mask, s);
+  FilterFinishKernel<<<1, kThreads, 0, stream>>>(
+      temperature, by_top_k ? top_k : 0, top_p, min_p, eff_keep, u, s, out);
   return Status();
 }
 
