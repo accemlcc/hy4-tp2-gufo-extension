@@ -2207,3 +2207,21 @@ ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E102):
 Because `ScreenKernel` is already at ~90% of DRAM bandwidth roof (0.49 ms vs
 0.45 ms floor for 108 MB), doubling occupancy yielded noise-level change.
 Rejected.
+
+## E104: Line-number-stripped prompt lookup for numbered tool outputs (2026-12-24)
+
+Adapted Gufo `#2140`'s `StripNumberedLines` and `PromptLookup::FindIn` into
+`prompt_lookup.hpp` and `runner.cpp`: incrementally scans the prompt prefix for
+runs of >= 3 consecutively numbered lines (`\t`, `→`, `:`, `|`, as from
+`cat -n` or file-read tools), tokenizes the stripped blocks with `-1`
+sentinels into a secondary `PromptLookup` view, and falls back to it when raw
+history lookup misses.
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (`gufo serve`, against E102; all 3
+prompts bit-identical):
+- `numbered_edit` (512 tok editing a numbered Python file): A 48.86 tok/s
+  (10.458 s; 2 copy rounds, 9/30 copied tokens accepted) -> B 51.24 tok/s
+  (9.973 s; 14 copy rounds, 151/192 copied tokens accepted, **+4.87%**)
+- `tool_three_events` (non-numbered): 55.13 -> 55.13 tok/s (**0.00%**)
+- `prose_code` (non-numbered): 30.53 -> 30.53 tok/s (**0.00%**)
+Retained.

@@ -22,6 +22,7 @@ adapted here, not shared; changes to them are this repository's own.
 | `hy4_read_ahead` in `kernels/rocm/hy4_kernels.hip.cpp`, `Model::ReadAhead` | Gufo `b6f963cf` (`src/families/qwen/qwen4exp_engine/rocm/`: `PrefetchRangesKernel`, `Executor::Prefetch`) | reading weights into the last-level cache on a side stream; spots, amounts and workgroups are Hy4's |
 | `exl3/`, `tests/exl3_*` | `gufo-org/qwen38-flash-next-exl3-gufo-extension` `3b3675c` (MIT, adapting Crucible `6c8b36f` Apache-2.0 and ExLlamaV3 `8c593e4` MIT) | EXL3 `mul1` trellis format, safetensors pack loader, host reference and `gfx1151` wave32 GEMV/WMMA-GEMM/Q8-expansion HIP kernels; namespace moved to `gufo::models::hy4_flash::exl3` and `Pack` extended for `hy_v4_flash` and FP8/U8 Engram tensors |
 | `tools/engram_split.py` | `ds41-gufo-extension` `51b367e` (`tools/ds41/engram_split.py`) | standalone stdlib script to re-label `split.no` and `split.count` on a reflink copy of an Engram GGUF shard so builds with different shard counts can share one FP8 Engram table |
+| `StripNumberedLines`, `PromptLookup::FindIn` in `prompt_lookup.hpp` | Gufo `6cbe6cda9` (`src/runtime/speculative/numbered_lines.hpp`, `prompt_lookup.hpp`, #2140) | strips consecutive line-number prefixes (`cat -n`, read tools) into a secondary prompt-lookup view so code edits copy without line numbers |
 
 The model's reference implementations, which nothing here copies:
 

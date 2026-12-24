@@ -200,6 +200,7 @@ public:
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
     lookup_.Clear();
+    ClearLineView();
     ResetDflyTracker();
   }
 
@@ -217,6 +218,26 @@ public:
   }
   /// Prompt lookup over the session's committed tokens.
   [[nodiscard]] lookup::PromptLookup<std::int32_t>& lookup() { return lookup_; }
+  /// Prompt lookup over line-number-stripped prompt blocks
+  /// (StripNumberedLines).
+  [[nodiscard]] lookup::PromptLookup<std::int32_t>& view_lookup() {
+    return view_lookup_;
+  }
+  [[nodiscard]] std::vector<std::int32_t>& view_tokens() {
+    return view_tokens_;
+  }
+  [[nodiscard]] std::size_t& view_scanned() { return view_scanned_; }
+  [[nodiscard]] std::int32_t& view_last() { return view_last_; }
+  void ClearLineView() noexcept {
+    view_lookup_.Clear();
+    view_tokens_.clear();
+    view_scanned_ = 0;
+    view_last_ = -1;
+  }
+  void BeginLookupRequest() noexcept {
+    lookup_.BeginRequest();
+    view_lookup_.BeginRequest();
+  }
   bool ShouldSkipDfly(bool adaptive_enabled) noexcept {
     if (!adaptive_enabled || dfly_cooldown_ == 0)
       return false;
@@ -256,6 +277,10 @@ public:
 private:
   std::shared_ptr<ImageSource> images_;
   lookup::PromptLookup<std::int32_t> lookup_;
+  lookup::PromptLookup<std::int32_t> view_lookup_;
+  std::vector<std::int32_t> view_tokens_;
+  std::size_t view_scanned_{0};
+  std::int32_t view_last_{-1};
   float dfly_ewma_acc_{1.0f};
   std::uint32_t dfly_rounds_{0};
   std::uint32_t dfly_cooldown_{0};
@@ -525,7 +550,7 @@ public:
       throw std::logic_error("Hy4 reused prefix does not match checkpoint");
     }
     auto& hy4 = RequireState(state);
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
   }
 
@@ -579,7 +604,7 @@ public:
     const std::size_t consumed =
         StepTokens(hy4, prompt, offset, max_input_tokens);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
     const PrefillYieldScope yields(hy4.session(), state);
@@ -626,7 +651,7 @@ public:
       rows.push_back(static_cast<std::uint32_t>(b - offset - 1));
     std::vector<std::vector<float>> logits;
     const auto tokens = EngineTokens(prompt.subspan(offset, *end - offset));
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
     const PrefillYieldScope yields(hy4.session(), state);
@@ -844,6 +869,7 @@ private:
     std::vector<std::int32_t> tokens;
     std::vector<std::int32_t> proposals;
     lookup::PromptLookup<std::int32_t>::Match copy{};
+    bool copy_from_view = false;
     bool sampled = false;  // the anchor was drawn
     std::uint32_t draft_count = 0;  // DFly2 drafts to ask for (DraftPlans)
     bool plain = false;    // the anchor alone: a one-token step
@@ -884,7 +910,7 @@ private:
         base_room, (dfly_max_rows ? dfly_max_rows : max_rows) - 1);
     if (!anchor.stop && copy_room > 0) {
       plan.copy = Copy(hy4, static_cast<std::int32_t>(anchor.token), work,
-                       copy_room, &plan.proposals);
+                       copy_room, &plan.proposals, &plan.copy_from_view);
       // Forced tokens replace a copy that leaves them or is no longer.
       auto forced = ForcedTokens(work, anchor.token, copy_room);
       if (!forced.empty() &&
@@ -893,6 +919,7 @@ private:
                forced, std::span(plan.proposals).first(forced.size())))) {
         plan.proposals = std::move(forced);
         plan.copy = {};
+        plan.copy_from_view = false;
         plan.forced = true;
       }
     }
@@ -1060,7 +1087,8 @@ private:
       session.Keep(kept);
     hy4.set_position(session.Position());
     if (plan.copy.length != 0)
-      hy4.lookup().Observe(plan.copy.start, proposals.size(), kept - 1);
+      (plan.copy_from_view ? hy4.view_lookup() : hy4.lookup())
+          .Observe(plan.copy.start, proposals.size(), kept - 1);
     if (plan.draft_count != 0)
       hy4.ObserveDfly(kept - 1, dfly_adaptive_);
     if (profile_) {
@@ -1108,38 +1136,102 @@ private:
     return selection;
   }
 
+  // Incrementally scan the prompt prefix of `committed` for numbered-line
+  // blocks (`cat -n`, read tools) and index their stripped token sequences
+  // separated by `-1` sentinels so answers that copy them without line numbers
+  // can use prompt lookup (adapted from Gufo #2140).
+  void ExtendLineView(Hy4TextRunnerState& hy4,
+                      const std::vector<std::int32_t>& committed) const {
+    using Lookup = lookup::PromptLookup<std::int32_t>;
+    const auto request_start = hy4.lookup().Save().request_start;
+    const std::size_t end =
+        request_start == Lookup::kNoState
+            ? committed.size()
+            : std::min<std::size_t>(request_start, committed.size());
+    std::size_t& scanned = hy4.view_scanned();
+    std::int32_t& last = hy4.view_last();
+    if (scanned > committed.size() ||
+        (scanned != 0 && committed[scanned - 1] != last))
+      hy4.ClearLineView();
+    if (end <= scanned)
+      return;
+    std::string text;
+    for (std::size_t i = scanned; i < end; ++i)
+      text += DecodeToken(committed[i]);
+    const auto blocks = lookup::StripNumberedLines(text);
+    auto& view_tokens = hy4.view_tokens();
+    for (const auto& block : blocks) {
+      for (const std::int32_t token : tokenizer_->Encode(block))
+        view_tokens.push_back(token);
+      view_tokens.push_back(-1);
+    }
+    scanned = end;
+    last = committed[end - 1];
+    if (!blocks.empty())
+      hy4.view_lookup().Extend(view_tokens);
+  }
+
   // Prompt lookup (PromptLookup): up to `cap` of the session's committed
   // tokens that followed an earlier occurrence of the context ending in
-  // `anchor`, as far as every competing occurrence agrees. Greedy requests
-  // need 12 matching tokens and copy up to 15, filling a 16-token verify
-  // pass; sampled ones need 24, copy only from their prompt and at most 7,
-  // since their draws leave a long copy more often (E34). A request's first
+  // `anchor`, as far as every competing occurrence agrees. When the raw
+  // history misses, falls back to line-number-stripped prompt blocks. Greedy
+  // requests need 12 matching tokens and copy up to 15, filling a 16-token
+  // verify pass; sampled ones need 24, copy only from their prompt and at most
+  // 7, since their draws leave a long copy more often (E34). A request's first
   // step copies nothing. Returns the source, or a zero-length match.
   lookup::PromptLookup<std::int32_t>::Match Copy(
       Hy4TextRunnerState& hy4, std::int32_t anchor,
       const sampling::SamplerState& sampler, std::size_t cap,
-      std::vector<std::int32_t>* copies) const {
+      std::vector<std::int32_t>* copies, bool* from_view) const {
     using Lookup = lookup::PromptLookup<std::int32_t>;
+    *from_view = false;
     Lookup& lk = hy4.lookup();
+    Lookup& view_lk = hy4.view_lookup();
     const std::vector<std::int32_t>& committed = hy4.session().History();
-    if (!lk.Step(committed.size()))
+    const bool stepped = lk.Step(committed.size());
+    (void)view_lk.Step(committed.size());
+    if (!stepped)
       return {};
     const bool sampled = !sampler.config().can_use_unmodified_argmax();
     cap = std::min<std::size_t>(cap, sampled ? 7 : Session::kTapRows - 1);
+    const std::size_t minimum =
+        sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch;
     lk.Extend(committed, sampled);
     std::size_t agreed = 0;
-    const auto match = lk.Find(
-        committed, std::span<const std::int32_t>(&anchor, 1),
-        sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch, false, &agreed);
-    if (match.length == 0)
+    const auto match =
+        lk.Find(committed, std::span<const std::int32_t>(&anchor, 1), minimum,
+                false, &agreed);
+    if (match.length != 0) {
+      while (copies->size() < std::min(cap, agreed)) {
+        const std::int32_t token = committed[match.start + copies->size()];
+        copies->push_back(token);
+        if (IsStopToken(token))
+          break;
+      }
+      return copies->empty() ? Lookup::Match{} : match;
+    }
+    ExtendLineView(hy4, committed);
+    const auto& view_tokens = hy4.view_tokens();
+    if (view_tokens.empty())
+      return {};
+    agreed = 0;
+    const auto view_match = view_lk.FindIn(
+        view_tokens, committed, std::span<const std::int32_t>(&anchor, 1),
+        minimum, false, &agreed);
+    if (view_match.length == 0)
       return {};
     while (copies->size() < std::min(cap, agreed)) {
-      const std::int32_t token = committed[match.start + copies->size()];
+      const std::int32_t token = view_tokens[view_match.start + copies->size()];
+      if (token < 0)
+        break;
       copies->push_back(token);
       if (IsStopToken(token))
         break;
     }
-    return copies->empty() ? Lookup::Match{} : match;
+    if (copies->empty())
+      return {};
+    *from_view = true;
+    return view_match;
   }
 
   // Device-side sampling without downloading logits: handles deferred draws,
