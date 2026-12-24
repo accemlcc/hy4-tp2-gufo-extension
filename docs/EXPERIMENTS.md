@@ -100,6 +100,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E92 | INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill | rejected |
 | E93 | Bucket-order routed MoE intermediate with coalesced 16-byte stores | rejected |
 | E94 | XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` | rejected |
+| E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2028,3 +2029,23 @@ With 16 waves/block (`4 waves/SIMD`), VGPRs already cap occupancy at 2
 blocks/WGP (73.8 KiB <= 128 KiB WGP LDS), so dropping LDS from 36.9 to 32.0 KiB
 cannot add a 3rd block/WGP while the swizzle address math pushed Q6K over the
 192-VGPR cliff. Rejected.
+
+## E95: Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` (2026-12-24)
+
+Adapted Gufo `qwen4exp`'s `RegWGemmKernel` (`#2426`) to `Q8_0` dense FP16
+prefill projections (`hy4_f16_mm.hip.cpp`): 256 threads (8 waves, 256 rows/block,
+`amdgpu_waves_per_eu(6)` -> 3 blocks/WGP) where half-waves decode distinct
+weight rows (32 rows/wave), each weight fragment feeds two WMMAs (`own` and
+`SwapHalves`) per conflict-free XOR-swizzled activation load from 32 KiB LDS
+(zero `permlanex16` on activations), and `NA = 8 / 4 / 2` specializations keep
+every pass width chunk-invariant (`--chunkcheck 399`: `113/113` same top,
+`max |dlogit| 0.0000`, `mean KL 0.000000`; `VGPR = 219 / 149 / 110`, 0 spills).
+
+ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
+- `K <= 3072` (`pp2048`): A1 2.221 s / A2 2.224 s (avg 2.2225 s, 921.45 tok/s)
+  vs B1 2.190 s / B2 2.188 s (avg 2.1890 s, 935.45 tok/s, **+1.52%**, -33.5 ms)
+- `K <= 3072` (`pp4096`): A1 4.301 s / A2 4.305 s (avg 4.3030 s, 951.90 tok/s)
+  vs B1 4.235 s / B2 4.240 s (avg 4.2375 s, 966.60 tok/s, **+1.54%**, -65.5 ms)
+- Extending to `K = 8192 / 16384` (`attn_output`) slowed `pp2048` back to
+  2.2020 s (+1.02%) due to 4.45 MiB per-block weight row span TLB pressure, so
+  `regw_q8_kernel` is gated to `K <= 3072`. Retained.
