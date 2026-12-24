@@ -90,7 +90,9 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
   std::vector<std::size_t> offsets;
   std::vector<ContentSpan> spans;
   std::size_t stable = 0;
-  const std::string text = RenderChat(request, &offsets, &spans, &stable);
+  std::size_t shared = 0;
+  const std::string text =
+      RenderChat(request, &offsets, &spans, &stable, &shared);
   const std::int32_t start = SingleToken(tokenizer, Hy4Tokens::kImageStart);
   const std::int32_t pad = SingleToken(tokenizer, Hy4Tokens::kImagePad);
   const std::int32_t end = SingleToken(tokenizer, Hy4Tokens::kImageEnd);
@@ -108,6 +110,11 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
                                                         base);
       counted = true;
     }
+    // The leading system turns precede every image, so the first piece holds
+    // them.
+    if (base == 0)
+      prompt.shared_prefix_tokens =
+          tokenizer.TokensBefore(piece, shared, tokens.size(), spans, base);
     if (tokens.size() > max_context - std::min<std::size_t>(
                                           max_context, prompt.tokens.size())) {
       throw std::length_error(

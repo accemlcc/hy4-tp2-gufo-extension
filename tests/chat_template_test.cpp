@@ -3,6 +3,8 @@
 // Hy4 tool-call blocks scanned back into the calls that produced them.
 #include "chat_template.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -196,6 +198,40 @@ void CheckStablePrefix(const ChatRequest& request, const std::string& name) {
          name + ": stable prefix with image offsets");
 }
 
+// The shared prefix is the leading system turns, the same whatever follows
+// them: another conversation with these system messages and tools renders the
+// same bytes up to there, and it falls on a cut.
+void CheckSharedPrefix(const ChatRequest& request, const std::string& name) {
+  std::vector<hy4::ContentSpan> spans;
+  std::size_t shared = 0;
+  const std::string text =
+      hy4::RenderChat(request, nullptr, &spans, nullptr, &shared);
+  ChatRequest other = request;
+  std::size_t system = 0;
+  while (system < request.messages.size() &&
+         (request.messages[system].role == ChatRole::kSystem ||
+          request.messages[system].role == ChatRole::kDeveloper))
+    ++system;
+  other.messages.erase(
+      other.messages.begin() + static_cast<std::ptrdiff_t>(system),
+      other.messages.end());
+  other.messages.emplace_back(ChatRole::kUser, "Another conversation.");
+  std::size_t other_shared = 0;
+  const std::string rendered =
+      hy4::RenderChat(other, nullptr, nullptr, nullptr, &other_shared);
+  Expect(shared > 0 && shared == other_shared &&
+             text.compare(0, shared, rendered, 0, shared) == 0,
+         name + ": shared prefix repeats in another conversation");
+  Expect(std::ranges::count(Cuts(text, spans), shared) > 0,
+         name + ": shared prefix ends at a control token");
+  Expect(text.substr(0, shared).ends_with(hy4::Hy4Tokens::kEnd),
+         name + ": shared prefix ends after a turn");
+  std::vector<std::size_t> offsets;
+  std::size_t bare = 0;
+  (void)hy4::RenderChat(request, &offsets, nullptr, nullptr, &bare);
+  Expect(bare == shared, name + ": shared prefix with image offsets");
+}
+
 // The first difference, for the failure message.
 std::string Diff(const std::string& got, const std::string& want) {
   std::size_t i = 0;
@@ -260,6 +296,7 @@ void CheckGoldens() {
       bare_text.append(bare, span.offset, span.size);
     Expect(text == bare_text, name + ": content spans with image offsets");
     CheckStablePrefix(request, name);
+    CheckSharedPrefix(request, name);
     for (const bool preserve : {false, true}) {
       ChatRequest variant = request;
       variant.reasoning.preserve_thinking = preserve;

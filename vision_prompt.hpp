@@ -48,6 +48,8 @@ struct ImagePrompt {
   std::vector<Image> images;
   /// Tokens a following user turn keeps (RenderChat's stable prefix).
   std::size_t stable_prefix_tokens = 0;
+  /// Tokens of the leading system turns (RenderChat's shared prefix).
+  std::size_t shared_prefix_tokens = 0;
   /// Identity of all images.
   std::vector<std::uint8_t> cache_identity;
   /// Identity of the images starting before `token_count`.

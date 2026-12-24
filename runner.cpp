@@ -465,22 +465,28 @@ public:
       }
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
+      prepared.shared_prefix_tokens = prompt->shared_prefix_tokens;
       context->prompt = std::move(prompt);
       prepared.context = std::move(context);
       return prepared;
     }
     // One tokenization: the stable frontier (what a following user turn
-    // keeps) follows a special token, so its tokens are the prompt's less
-    // those of the text after it.
+    // keeps) and the end of the leading system turns (what a new conversation
+    // repeats) follow a special token, so their tokens are the prompt's less
+    // those of the text after them.
     std::vector<ContentSpan> spans;
     std::size_t stable = 0;
-    const std::string rendered = RenderChat(request, nullptr, &spans, &stable);
+    std::size_t shared = 0;
+    const std::string rendered =
+        RenderChat(request, nullptr, &spans, &stable, &shared);
     auto tokens = RunnerTokens(tokenizer_->EncodeWithSpecials(rendered, spans));
     if (tokens.empty())
       return std::nullopt;
     TextPreparedPrompt prepared{std::move(tokens), nullptr};
     prepared.cache_prefix_tokens = tokenizer_->TokensBefore(
         rendered, stable, prepared.tokens.size(), spans);
+    prepared.shared_prefix_tokens = tokenizer_->TokensBefore(
+        rendered, shared, prepared.tokens.size(), spans);
     return prepared;
   }
 

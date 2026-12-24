@@ -71,7 +71,7 @@ cmake --build --preset release --parallel 4
 ## Install as a module
 
 `gufo extension install` builds the extension against the Gufo you run, so it
-needs extension API 0.3.43 or later in the same 0.3 series (the pinned Gufo
+needs extension API 0.3.93 or later in the same 0.3 series (the pinned Gufo
 `main` `b6f963cf` reports 0.3.138, the v0.44.0 release 0.3.122). Older
 releases such as v0.35.0 (API 0.3.20) are rejected. The `edge` container
 follows `main`:
