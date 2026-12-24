@@ -36,8 +36,8 @@ Hy4.1 Flash has the same architecture with retrained weights. The
 [AngelSlim Q4_K_M](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) is the
 build tested here, with the DFly2.1 drafter from Tencent's checkpoint
 (`model-00132-of-00132.safetensors`, 0.84 GiB resident) and
-`mmproj-Hy4.1-flash-BF16.gguf` from the Xylolabs repository. It decodes at 19.6
-tok/s, and with DFly2.1 at 20 to 39 tok/s on prose and code and 37 to 65 on
+`mmproj-Hy4.1-flash-BF16.gguf` from the Xylolabs repository. It decodes at 21.1
+tok/s, and with DFly2.1 at 21 to 40 tok/s on prose and code and 37 to 67 on
 tool calls. Use each drafter with the model version it was trained for.
 
 EXL3 safetensors checkpoints (such as
@@ -114,6 +114,11 @@ gufo serve llm -m /path/to/hy4-flash-exl3-4bpw \
   --mmproj mmproj-Hy4-flash-BF16.gguf \
   --dfly-model /path/to/dfly2-b6
 ```
+
+With a BF16 LM head (the AngelSlim GGUFs), decoding computes only the head rows
+that can win. Replies for a fixed `seed` are repeatable but differ from those of
+the full head; start the server with `HY4_HEAD_SCREEN=0` to get the full head
+back, about 2 to 5% slower.
 
 The second GGUF shard (the Engram table) must sit beside the first (or
 `ngram_embedding.safetensors` inside an EXL3 directory). Without

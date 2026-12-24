@@ -5,6 +5,7 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -565,7 +566,38 @@ bool Model::AllocScratch(std::string* error) {
   }
   if (hipStreamSynchronize(stream_) != hipSuccess)
     return Fail(error, "hy4: wk_b split failed");
-  return RouterToBf16(error);
+  return RouterToBf16(error) && BuildHeadScreen(error);
+}
+
+bool Model::BuildHeadScreen(std::string* error) {
+  static_assert(HY4_HEAD_SCREEN_TOKENS >= kVecMax);
+  const char* env = std::getenv("HY4_HEAD_SCREEN");
+  const Tensor& w = weights_.output;
+  const std::uint32_t rows = config_.n_vocab;
+  if ((env && std::strtol(env, nullptr, 10) == 0) || w.type != HY4_TYPE_BF16 ||
+      config_.n_embd != HY4_HEAD_SCREEN_COLS || rows % 64 != 0 ||
+      rows > HY4_HEAD_SCREEN_MAX_ROWS)
+    return true;
+  const std::uint64_t sketch_bytes = hy4_head_sketch_bytes(rows);
+  const std::uint64_t scratch_bytes = hy4_head_screen_scratch_bytes(rows);
+  std::uint8_t* sketch = nullptr;
+  std::uint8_t* scratch = nullptr;
+  if (!DeviceAlloc(&sketch, sketch_bytes, &allocations_) ||
+      !DeviceAlloc(&scratch, scratch_bytes, &allocations_) ||
+      !DeviceAlloc(&head_.x, std::uint64_t{kVecMax} * config_.n_embd,
+                   &allocations_))
+    return Fail(error, "hy4: head screen allocation failed");
+  if (hy4_head_sketch(static_cast<const std::uint16_t*>(w.data), rows, sketch,
+                      stream_) != 0) {
+    std::fprintf(stderr, "hy4: the LM head has no sketch, reading it whole\n");
+    return true;
+  }
+  head_.sketch = sketch;
+  head_.scratch = scratch;
+  resident_bytes_ += sketch_bytes + scratch_bytes;
+  std::fprintf(stderr, "hy4: LM head screened (%.0f MiB sketch)\n",
+               sketch_bytes / 1048576.0);
+  return true;
 }
 
 // The router is stored as F32 whose values are BF16 (the checkpoint's): kept
@@ -767,6 +799,16 @@ bool Session::EnsureLogits(std::string* error) const {
   const float* src =
       model_->decode_scratch_->logits + std::size_t{logits_row0_} * v;
   hipStream_t st = model_->stream_;
+  if (model_->head_.sketch) {
+    // The pass kept its head inputs instead of its logits.
+    const Exec ex{st, model_->blas_, false, model_->gemv_scratch_, nullptr};
+    if (!MatVec(model_->weights_.output,
+                model_->head_.x +
+                    std::size_t{logits_row0_} * model_->config_.n_embd,
+                const_cast<float*>(src), model_->config_.n_vocab,
+                model_->config_.n_embd, logits_count_, ex, error))
+      return false;
+  }
   if (logits_count_ == 1) {
     last_logits_.resize(v);
     if (hipMemcpyAsync(last_logits_.data(), src, v * sizeof(float),
@@ -817,6 +859,29 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
       }
       model_->sample_mask_words_.assign(mask, mask + expected_words);
     }
+  }
+  if (const auto& head = model_->head_; head.sketch) {
+    // The largest logit plus Gumbel noise is a draw from the softmax; `u`
+    // seeds the noise.
+    std::int32_t drawn = -1;
+    if (hy4_head_select(
+            static_cast<const std::uint16_t*>(model_->weights_.output.data),
+            vocab, head.x, logits_row0_ + row, 1,
+            mask ? model_->sample_mask_ : nullptr, temperature,
+            std::bit_cast<std::uint64_t>(u), head.scratch, model_->argmax_dev_,
+            st) != 0 ||
+        hipMemcpyAsync(model_->argmax_host_, model_->argmax_dev_,
+                       sizeof(std::int32_t), hipMemcpyDeviceToHost,
+                       st) != hipSuccess ||
+        hipStreamSynchronize(st) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    drawn = model_->argmax_host_[0];
+    if (drawn < 0 || static_cast<std::uint32_t>(drawn) >= vocab)
+      return false;
+    *token = drawn;
+    return true;
   }
   const float* row_ptr =
       model_->decode_scratch_->logits + std::size_t{logits_row0_ + row} * vocab;
@@ -1586,13 +1651,31 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                     std::ranges::all_of(parts, [](const PassPart& pp) {
                       return pp.lazy_logits;
                     });
+  // The rows' largest logits in argmax_dev_, and their logits or, with a
+  // screened head, what computes them.
+  const auto lazy_head = [&](const float* x, std::uint32_t count) {
+    if (m.head_.sketch) {
+      HY4_CHECK(hipMemcpyAsync(m.head_.x, x,
+                               std::size_t{count} * c.n_embd * sizeof(float),
+                               hipMemcpyDeviceToDevice, st));
+      HY4_CHECK(hy4_head_screen(m.head_.sketch, c.n_vocab, m.head_.x, count,
+                                m.head_.scratch, st));
+      HY4_CHECK(
+          hy4_head_select(static_cast<const std::uint16_t*>(w.output.data),
+                          c.n_vocab, m.head_.x, 0, count, nullptr, 0.0f, 0,
+                          m.head_.scratch, m.argmax_dev_, st));
+      return true;
+    }
+    if (!MatVec(w.output, x, s.logits, c.n_vocab, c.n_embd, count, ex, error))
+      return false;
+    HY4_CHECK(hy4_argmax_rows(s.logits, count, c.n_vocab, m.argmax_work_,
+                              m.argmax_dev_, st));
+    return true;
+  };
   if (lazy) {
     if (parts.size() == 1 && !parts.front().all_logits) {
-      if (!MatVec(w.output, s.cur + std::size_t{n - 1} * c.n_embd, s.logits,
-                  c.n_vocab, c.n_embd, 1, ex, error))
+      if (!lazy_head(s.cur + std::size_t{n - 1} * c.n_embd, 1))
         return false;
-      HY4_CHECK(hy4_argmax_rows(s.logits, 1, c.n_vocab, m.argmax_work_,
-                                m.argmax_dev_, st));
       HY4_CHECK(hipMemcpyAsync(m.argmax_host_, m.argmax_dev_,
                                sizeof(std::int32_t), hipMemcpyDeviceToHost,
                                st));
@@ -1609,10 +1692,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       se.last_argmax_ = a >= 0 ? std::optional<std::int32_t>(a) : std::nullopt;
       m.logits_owners_.push_back(&se);
     } else {
-      if (!MatVec(w.output, s.cur, s.logits, c.n_vocab, c.n_embd, n, ex, error))
+      if (!lazy_head(s.cur, n))
         return false;
-      HY4_CHECK(hy4_argmax_rows(s.logits, n, c.n_vocab, m.argmax_work_,
-                                m.argmax_dev_, st));
       HY4_CHECK(hipMemcpyAsync(m.argmax_host_, m.argmax_dev_,
                                std::size_t{n} * sizeof(std::int32_t),
                                hipMemcpyDeviceToHost, st));

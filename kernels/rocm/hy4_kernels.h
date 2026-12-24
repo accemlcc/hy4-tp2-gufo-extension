@@ -581,6 +581,30 @@ int hy4_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
                             uint32_t n_experts, int32_t* rows, int32_t* bounds,
                             int32_t* tiles, uint32_t max_tiles,
                             hipStream_t stream);
+/* A screened LM head over a BF16 matrix [rows][HY4_HEAD_SCREEN_COLS] (rows a
+ * multiple of 64): the largest logit, or a sample, of a row of logits without
+ * reading most of the head. hy4_head_sketch writes hy4_head_sketch_bytes and
+ * synchronizes; it fails for weights that are not finite or reach 256.
+ * hy4_head_screen bounds every logit of n inputs x [n][cols] in `scratch`
+ * (hy4_head_screen_scratch_bytes). hy4_head_select then writes, for inputs
+ * first .. first + n - 1 of the same x, the row in out[0 .. n - 1] with the
+ * largest finite logit hy4_gemv_float gives (the lowest on ties), or with
+ * temperature > 0 the row with the largest logit + temperature * Gumbel noise:
+ * a draw from softmax(logits / temperature), fixed by `seed`. `mask`
+ * (nullable) admits rows as in hy4_sample_row; -1 when no row qualifies. */
+#define HY4_HEAD_SCREEN_COLS 3072
+#define HY4_HEAD_SCREEN_TOKENS 16
+#define HY4_HEAD_SCREEN_MAX_ROWS 262144
+uint64_t hy4_head_sketch_bytes(uint32_t rows);
+uint64_t hy4_head_screen_scratch_bytes(uint32_t rows);
+int hy4_head_sketch(const uint16_t* w, uint32_t rows, void* sketch,
+                    hipStream_t stream);
+int hy4_head_screen(const void* sketch, uint32_t rows, const float* x,
+                    uint32_t n, void* scratch, hipStream_t stream);
+int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
+                    uint32_t first, uint32_t n, const uint32_t* mask,
+                    float temperature, uint64_t seed, void* scratch,
+                    int32_t* out, hipStream_t stream);
 /* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
  * with 0 bytes) and discards them, so that they are in the last-level cache
  * when a later kernel needs them. */

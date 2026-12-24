@@ -7,8 +7,8 @@ later.
 
 - **Hy4.1 Flash:** loads and serves (tested with the AngelSlim `Q4_K_M`: chat,
   reasoning, tool calls and images), with its DFly2.1 drafter through
-  `--dfly-model`: 19.6 tok/s alone, 20 to 39 with the drafter on prose and code
-  and 37 to 65 on tool calls, with identical greedy replies (E82).
+  `--dfly-model`: 21.1 tok/s alone, 21 to 40 with the drafter on prose and code
+  and 37 to 67 on tool calls, with identical greedy replies (E82, E87).
 - **Tool calls:** the tokens a call's grammar forces are drafted; four requests
   on EXL3 4 bpw with `DFly2-B6` decode 18 to 63% faster (E81, E82).
 - **New conversations** reuse a checkpoint after the system prompt: the second
@@ -17,6 +17,11 @@ later.
   slightly more drafts are accepted (E82).
 - **Decoding:** one-token passes read weights ahead while memory is idle: 3%
   less time per token on Hy4.1 `Q4_K_M`, 1 to 2% on EXL3 4 bpw (E86).
+- **Screened LM head** for BF16 heads (the AngelSlim GGUFs): greedy and sampled
+  decoding is about 5% faster without a drafter and 2 to 5% with DFly2.1, for
+  116 MB more memory. Greedy replies are unchanged; a fixed seed stays
+  repeatable but gives another reply than before. `HY4_HEAD_SCREEN=0` restores
+  the full head and its seeded replies (E87).
 - **Prefill:** the dense products of 33- to 64-token tails run 3 to 4 times
   faster on GGUF models (E83).
 - **Tokenizer:** non-ASCII symbols, digits and marks split as in Tencent's

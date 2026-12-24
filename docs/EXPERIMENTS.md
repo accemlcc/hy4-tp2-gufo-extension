@@ -90,8 +90,9 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E82 | Hy4.1 Flash with DFly2.1, and causal attention in every drafter's block | retained |
 | E83 | Prefill tails of 33 to 64 tokens on the wide kernel | retained |
 | E84 | Gufo's higher prefill attention occupancy and routed-expert LDS layout | rejected |
-| E85 | Chained decode launches; a screened LM head | rejected; feasible, not built |
+| E85 | Chained decode launches | rejected |
 | E86 | Reading weights ahead in one-token passes | retained |
+| E87 | A screened LM head for greedy and sampled decoding | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -1834,22 +1835,13 @@ Retained.
   tokens, 918 → 925 at about 6,640, where one slow request in the first server
   makes the difference. Rejected.
 
-## E85: Screened LM head and chained launches (2026-12-24)
+## E85: Chained decode launches (2026-12-24)
 
-- **Chained launches (Gufo #2137), rejected:** the attention gate with `wo`,
-  and the shared expert's SwiGLU with its down projection, each in one launch
-  for one-token passes. Bit-identical (`--passcheck 4`). Alternated token by
-  token on Hy4.1 `Q4_K_M`, 150 tokens each, median: 50.51 ms without, 50.40 the
-  first pair, 50.55 the second, 50.42 both.
-- **Screened head (Gufo #2366), feasible, not built:** Hy4.1's BF16 head takes
-  3.07 ms for one token and 3.21 ms for eight. Gufo screens greedy requests and
-  sampled ones that a small top-k or a min-p cuts short; Hy4's defaults
-  (temperature 0.9, no top-k, top-p 1) can draw any row. Adding Gumbel noise to
-  the logits and taking the largest draws from the same distribution and can be
-  screened, but gives other replies for a given seed. Simulated on 64 positions
-  of a 1,949-token text with Gufo's two-bit sketch and its bound (104 MB
-  instead of 742 MB read), rows of 120,832 left to compute exactly: median 10,
-  at most 501 greedy; median 11, at most 441 at temperature 0.9.
+From Gufo #2137: the attention gate with `wo`, and the shared expert's SwiGLU
+with its down projection, each in one launch for one-token passes.
+Bit-identical (`--passcheck 4`). Alternated token by token on Hy4.1 `Q4_K_M`,
+150 tokens each, median: 50.51 ms without, 50.40 the first pair, 50.55 the
+second, 50.42 both. Rejected.
 
 ## E86: Reading weights ahead in one-token passes (2026-12-24)
 
@@ -1882,3 +1874,39 @@ the three writing prompts; with DFly2.1 only the Italian story moved (20.2 →
 Passes of two tokens gained about 1% and passes of four and eight nothing
 beyond noise, so only one-token passes read ahead. DeepSeek V4.1 decoded 5 to
 6% slower with its version. Retained.
+
+## E87: A screened LM head (2026-12-24)
+
+Adapted from Gufo #2366. A BF16 head of 742 MB takes 3.07 ms for one token and
+3.21 ms for eight. A two-bit sketch of it (108 MB) bounds every logit from
+above in 0.48 and 0.59 ms, and only rows whose bound reaches the best exact
+score are computed from the head, with the full head's arithmetic. The bound
+fails for a row with a probability of at most 2^-50 (`hy4_head_screen.hip.cpp`).
+
+Gufo screens greedy requests and sampled ones that a small top-k or a min-p cuts
+short. Hy4's defaults (temperature 0.9, no top-k, top-p 1) can draw any row, so
+a draw here takes the largest logit plus Gumbel noise times the temperature,
+which has the softmax's distribution and can be screened too. On 64 positions of
+a 1,949-token text the screen left a median of 10 rows greedy and 11 at
+temperature 0.9, at most 501 (simulated with Gufo's bound).
+
+Seeds stay repeatable but give other replies than before. `HY4_HEAD_SCREEN=0`
+restores the full head, its seeded replies and 116 MB. Log probabilities,
+penalties, top-k, top-p and min-p compute the full logits when they are read.
+
+Hy4.1 `Q4_K_M` through `gufo serve`, decode tok/s, screen off and on:
+
+| request | no drafter | DFly2.1 |
+| --- | ---: | ---: |
+| tool call: one event | 32.9 → 34.5 | 65.3 → 66.7 |
+| tool call: three events | 32.7 → 34.2 | 63.1 → 64.4 |
+| tool call: write a file | 21.0 → 22.1 | 36.6 → 37.3 |
+| tool call: shell command | 43.6 → 45.6 | 57.2 → 58.3 |
+| B-tree explanation | 19.7 → 21.1 | 25.5 → 26.1 |
+| Python LRU cache | 20.1 → 21.1 | 39.0 → 40.0 |
+| Italian story | 20.0 → 21.1 | 20.5 → 21.4 |
+| thinking | 22.7 → 23.9 | 37.9 → 38.8 |
+
+Greedy replies are identical. At the default sampling, requests whose replies
+stayed the same gained 2 to 3%. F16 heads (Xylolabs) are not screened, and EXL3
+heads cannot be: their rows do not decode one by one. Retained.
