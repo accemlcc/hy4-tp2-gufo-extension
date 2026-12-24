@@ -90,7 +90,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E82 | Hy4.1 Flash with DFly2.1, and causal attention in every drafter's block | retained |
 | E83 | Prefill tails of 33 to 64 tokens on the wide kernel | retained |
 | E84 | Gufo's higher prefill attention occupancy and routed-expert LDS layout | rejected |
-| E85 | Screened LM head and chained decode launches | not ported |
+| E85 | Chained decode launches; a screened LM head | rejected; feasible, not built |
 | E86 | Reading weights ahead in one-token passes | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
@@ -1836,17 +1836,20 @@ Retained.
 
 ## E85: Screened LM head and chained launches (2026-12-24)
 
-Neither was built for Hy4.
-
-- **Screened head (Gufo #2366):** Hy4.1's BF16 head takes 3.07 ms for one token
-  and 3.21 ms for eight, about 6% of a one-token step. Gufo
-  screens greedy requests and sampled ones that a small top-k or a min-p cuts
-  short. Hy4's defaults (temperature 0.9, no top-k, top-p 1) can draw any row
-  and would read the full head. Drawing by Gumbel noise would make them a
-  largest-row search too, at the price of other replies for a given seed.
-- **Chained launches (Gufo #2137):** cover one-token passes only, while drafted
-  passes verify several. On DeepSeek V4.1 the `gufo bench` gain was within its
-  spread (20.10 ± 0.21 → 20.24 ± 0.18 tok/s, with three other changes).
+- **Chained launches (Gufo #2137), rejected:** the attention gate with `wo`,
+  and the shared expert's SwiGLU with its down projection, each in one launch
+  for one-token passes. Bit-identical (`--passcheck 4`). Alternated token by
+  token on Hy4.1 `Q4_K_M`, 150 tokens each, median: 50.51 ms without, 50.40 the
+  first pair, 50.55 the second, 50.42 both.
+- **Screened head (Gufo #2366), feasible, not built:** Hy4.1's BF16 head takes
+  3.07 ms for one token and 3.21 ms for eight. Gufo screens greedy requests and
+  sampled ones that a small top-k or a min-p cuts short; Hy4's defaults
+  (temperature 0.9, no top-k, top-p 1) can draw any row. Adding Gumbel noise to
+  the logits and taking the largest draws from the same distribution and can be
+  screened, but gives other replies for a given seed. Simulated on 64 positions
+  of a 1,949-token text with Gufo's two-bit sketch and its bound (104 MB
+  instead of 742 MB read), rows of 120,832 left to compute exactly: median 10,
+  at most 501 greedy; median 11, at most 441 at temperature 0.9.
 
 ## E86: Reading weights ahead in one-token passes (2026-12-24)
 
