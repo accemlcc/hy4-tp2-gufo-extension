@@ -15,6 +15,8 @@ later.
   one's first token arrives in 0.51 s instead of 1.59 s (E80).
 - **Drafting:** attention within the drafted block is causal, as in vLLM, and
   slightly more drafts are accepted (E82).
+- **Decoding:** one-token passes read weights ahead while memory is idle: 3%
+  less time per token on Hy4.1 `Q4_K_M`, 1 to 2% on EXL3 4 bpw (E86).
 - **Prefill:** the dense products of 33- to 64-token tails run 3 to 4 times
   faster on GGUF models (E83).
 - **Tokenizer:** non-ASCII symbols, digits and marks split as in Tencent's

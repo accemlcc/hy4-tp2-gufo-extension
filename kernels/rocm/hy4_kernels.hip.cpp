@@ -3435,6 +3435,40 @@ uint32_t Blocks(uint64_t count, uint32_t cap = 4096) {
 
 }  // namespace
 
+namespace {
+
+/* Three workgroups with eight loads per thread in flight take the bandwidth
+ * other kernels leave without slowing them: two are too slow to finish in
+ * time, and four or more compete (E86). */
+constexpr int kReadAheadBlocks = 3;
+
+__global__ __launch_bounds__(256) void ReadAheadKernel(
+    const uint4* __restrict__ a, uint64_t a_count, const uint4* __restrict__ b,
+    uint64_t b_count, uint32_t* sink) {
+  constexpr int kLoads = 8;
+  const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+  uint32_t acc = 0;
+  for (int r = 0; r < 2; ++r) {
+    const uint4* p = r ? b : a;
+    const uint64_t n = r ? b_count : a_count;
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + (kLoads - 1) * stride < n; i += kLoads * stride) {
+      uint4 v[kLoads];
+#pragma unroll
+      for (int k = 0; k < kLoads; ++k)
+        v[k] = p[i + k * stride];
+#pragma unroll
+      for (int k = 0; k < kLoads; ++k)
+        acc ^= v[k].x ^ v[k].w;
+    }
+  }
+  /* Keeps the loads; sink is null. */
+  if (acc == 0x9e3779b9u && sink)
+    *sink = acc;
+}
+
+}  // namespace
+
 extern "C" {
 
 int hy4_gather_rows(const void* src, uint64_t row_bytes, const int32_t* ids,
@@ -4434,6 +4468,16 @@ int hy4_quantize_q8_0_bf16(const uint16_t* src, uint64_t blocks, void* dst,
     return 0;
   QuantizeQ8Bf16<<<(blocks + kBlock - 1) / kBlock, kBlock, 0, stream>>>(
       src, static_cast<BlockQ8_0*>(dst), blocks);
+  return Status();
+}
+
+int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
+                   uint64_t b_bytes, hipStream_t stream) {
+  if (a_bytes + b_bytes == 0)
+    return 0;
+  ReadAheadKernel<<<kReadAheadBlocks, 256, 0, stream>>>(
+      static_cast<const uint4*>(a), a_bytes / sizeof(uint4),
+      static_cast<const uint4*>(b), b_bytes / sizeof(uint4), nullptr);
   return Status();
 }
 

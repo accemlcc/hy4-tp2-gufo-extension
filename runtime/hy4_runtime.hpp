@@ -189,6 +189,11 @@ private:
                                          std::uint32_t max_context);
   bool AllocScratch(std::string* error);
   bool RouterToBf16(std::string* error);
+  // Starts reading the first `limit` bytes of `a`, then of `b`, into the
+  // last-level cache on side_stream_, once stream_ gets here. Only a hint:
+  // stream_ never waits for it, and a failed launch is ignored.
+  void ReadAhead(std::uint64_t limit, const Tensor& a,
+                 const Tensor* b = nullptr) const;
 
   struct Shards;
   std::unique_ptr<Shards> shards_;

@@ -90,7 +90,8 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E82 | Hy4.1 Flash with DFly2.1, and causal attention in every drafter's block | retained |
 | E83 | Prefill tails of 33 to 64 tokens on the wide kernel | retained |
 | E84 | Gufo's higher prefill attention occupancy and routed-expert LDS layout | rejected |
-| E85 | Screened LM head, weight read-ahead and chained decode launches | not ported |
+| E85 | Screened LM head and chained decode launches | not ported |
+| E86 | Reading weights ahead in one-token passes | retained |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -1833,17 +1834,48 @@ Retained.
   tokens, 918 → 925 at about 6,640, where one slow request in the first server
   makes the difference. Rejected.
 
-## E85: Screened LM head, read-ahead and chained launches (2026-12-24)
+## E85: Screened LM head and chained launches (2026-12-24)
 
-None of these was built for Hy4.
+Neither was built for Hy4.
 
 - **Screened head (Gufo #2366):** Hy4.1's BF16 head takes 3.07 ms for one token
-  and 3.21 ms for eight, about 6% of a one-token step. The screen finds the top
-  rows exactly, but Hy4's default sampling (temperature 0.9, top-p 1) draws
-  from every row, so only greedy requests could use it.
+  and 3.21 ms for eight, about 6% of a one-token step. Gufo
+  screens greedy requests and sampled ones that a small top-k or a min-p cuts
+  short. Hy4's defaults (temperature 0.9, no top-k, top-p 1) can draw any row
+  and would read the full head. Drawing by Gumbel noise would make them a
+  largest-row search too, at the price of other replies for a given seed.
 - **Chained launches (Gufo #2137):** cover one-token passes only, while drafted
   passes verify several. On DeepSeek V4.1 the `gufo bench` gain was within its
   spread (20.10 ± 0.21 → 20.24 ± 0.18 tok/s, with three other changes).
-- **Weight read-ahead (part of #2366):** DeepSeek V4.1, whose expert kernels
-  Hy4's derive from, decoded 5 to 6% slower with it, as its routed experts
-  already saturate memory. Not measured on Hy4.
+
+## E86: Reading weights ahead in one-token passes (2026-12-24)
+
+From Gufo #2366 (`Prefetch`). The routed experts read at 218 to 224 of the 245
+GB/s ceiling, but take only about a quarter of a token (E58, E60); around the
+attention, the router and the layer boundary memory has bandwidth left. A small
+kernel on the side stream now reads weights there that a later kernel needs:
+16 MiB of the attention gate during the attention, 8 MiB each of the shared
+expert's gate and up after it, the latent projection (up to 6 MiB) during
+routing, and 8 MiB each of the next layer's `wq_a` and `wq_b` after the experts.
+
+Variants alternated token by token in one `hy4_eval_probe` run, about 100
+tokens each on Hy4.1 `Q4_K_M`, median ms per token: off 52.11; three spots
+without the router 51.28; all four 50.99 with four workgroups, 50.65 with
+three, 51.41 with two and 52.14 with six. Two gain less and six nothing.
+
+The retained version, on and off for 200 tokens each:
+
+| model | context | off | on |
+| --- | ---: | ---: | ---: |
+| Hy4.1 `Q4_K_M` | 400 | 54.69 | 52.86 |
+| Hy4.1 `Q4_K_M` | 6,000 | 53.20 | 51.51 |
+| Hy4 EXL3 `sc_4.00bpw` | 400 | 47.43 | 46.81 |
+| Hy4 EXL3 `sc_4.00bpw` | 6,000 | 48.74 | 47.83 |
+
+Through `gufo serve`, Hy4.1 without a drafter went from 19.6 to 20.0 tok/s on
+the three writing prompts; with DFly2.1 only the Italian story moved (20.2 →
+20.5). All replies are identical.
+
+Passes of two tokens gained about 1% and passes of four and eight nothing
+beyond noise, so only one-token passes read ahead. DeepSeek V4.1 decoded 5 to
+6% slower with its version. Retained.

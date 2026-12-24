@@ -581,6 +581,11 @@ int hy4_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
                             uint32_t n_experts, int32_t* rows, int32_t* bounds,
                             int32_t* tiles, uint32_t max_tiles,
                             hipStream_t stream);
+/* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
+ * with 0 bytes) and discards them, so that they are in the last-level cache
+ * when a later kernel needs them. */
+int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
+                   uint64_t b_bytes, hipStream_t stream);
 
 #ifdef __cplusplus
 }

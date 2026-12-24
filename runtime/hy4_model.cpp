@@ -42,6 +42,8 @@ inline std::uint64_t FastMod64(std::uint64_t x, std::uint32_t d,
 }  // namespace
 
 Model::~Model() {
+  if (side_stream_)
+    (void)hipStreamSynchronize(side_stream_);
   if (blas_) (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
   scratch_.reset();
   for (void* p : allocations_) (void)hipFree(p);

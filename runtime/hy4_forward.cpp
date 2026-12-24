@@ -1697,6 +1697,57 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   return true;
 }
 
+namespace {
+
+// Weights read ahead in one-token passes while a layer's small kernels leave
+// memory idle (E86): the attention gate during the attention, the shared
+// expert after it, the latent projection during routing, and the next layer's
+// query projections after the experts. Passes of more tokens gain nothing.
+constexpr std::uint64_t kReadAheadGate = std::uint64_t{16} << 20;
+constexpr std::uint64_t kReadAheadShared = std::uint64_t{8} << 20;
+constexpr std::uint64_t kReadAheadLatent = std::uint64_t{6} << 20;
+constexpr std::uint64_t kReadAheadQuery = std::uint64_t{8} << 20;
+
+struct WeightRange {
+  const void* data = nullptr;
+  std::uint64_t bytes = 0;
+};
+
+// The bytes a decode GEMV reads of `w`, from its start; none for types that
+// are not read ahead.
+WeightRange DecodeWeights(const Tensor& w) {
+  if (w.type == kTypeExl3)
+    return {w.exl3.tiles, w.exl3.ExpertWords() * sizeof(std::uint32_t)};
+  if (!w.data || w.dims.size() < 2)
+    return {};
+  const std::uint64_t superblocks = w.dims[0] * w.dims[1] / 256;
+  switch (w.type) {
+    case HY4_TYPE_Q8_0:
+      return {w.data, superblocks * 272};
+    case HY4_TYPE_Q6_K:
+      return {w.data, superblocks * 210};
+    case HY4_TYPE_Q5_K:
+      return {w.data, superblocks * 176};
+    case HY4_TYPE_Q4_K:
+      return {w.data, superblocks * 144};
+    default:
+      return {};
+  }
+}
+
+}  // namespace
+
+void Model::ReadAhead(std::uint64_t limit, const Tensor& a,
+                      const Tensor* b) const {
+  const WeightRange ra = DecodeWeights(a);
+  const WeightRange rb = b ? DecodeWeights(*b) : WeightRange{};
+  if (hipEventRecord(side_start_, stream_) != hipSuccess ||
+      hipStreamWaitEvent(side_stream_, side_start_, 0) != hipSuccess ||
+      hy4_read_ahead(ra.data, std::min(ra.bytes, limit), rb.data,
+                     std::min(rb.bytes, limit), side_stream_) != 0)
+    (void)hipGetLastError();
+}
+
 bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
                         std::uint32_t n, std::string* error) {
   Session& first = *parts.front().session;
@@ -1767,6 +1818,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   }
   if (c.has_indexer[il] && !IndexerProject(parts, il, n, error))
     return false;
+  if (!batched && n == 1)
+    m.ReadAhead(kReadAheadGate, l.attn_gate);
   // Each session's rows: its cache, its keys and its selection.
   for (const Rows& part : parts) {
     if (!part.session->Attend(il, part.row0, part.n, fused_kv_store, error))
@@ -1805,6 +1858,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
       return false;
     if (!MatVec(l.wo, s.attv, s.y, c.n_embd, heads * c.head_v, n, ex, error))
       return false;
+    if (n == 1 && il >= c.n_dense_lead)
+      m.ReadAhead(kReadAheadShared, l.gate_shexp, &l.up_shexp);
   }
   // Decode passes norm s.y in the next boundary (hy4_hc_decode).
   if (batched)
@@ -2105,6 +2160,9 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   if (!MatVec(l.gate_inp, s.cur, s.logits_r, c.n_expert, c.n_embd, n, ex,
               error))
     return false;
+  const bool read_ahead = !batched && n == 1;
+  if (read_ahead)
+    m.ReadAhead(kReadAheadLatent, l.routed_down);
   HY4_CHECK(hy4_route(s.logits_r, l.exp_bias ? l.exp_bias.f32() : nullptr,
                       s.ids, s.route_w, n, c.n_expert, used,
                       c.expert_norm ? 1 : 0, c.expert_scale, st));
@@ -2192,6 +2250,12 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
               error))
     return false;
+  const auto read_next_layer = [&] {
+    if (read_ahead && il + 1 < c.n_layer) {
+      const Layer& next = m.weights_.layers[il + 1];
+      m.ReadAhead(kReadAheadQuery, next.wq_a, &next.wq_b);
+    }
+  };
   if (l.gate_exps.type == kTypeExl3) {
     if (!ex.exl3_scratch || l.up_exps.type != kTypeExl3 ||
         l.down_exps.type != kTypeExl3)
@@ -2213,6 +2277,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                 s.ffn_a, s.route_w, c.swiglu_clamp[il], plan,
                                 plan_stride, n))
       return Fail(error, "hy4: EXL3 routed down GEMV failed");
+    read_next_layer();
     HY4_CHECK(hy4_sum_slots(s.ffn_c, s.moe, n, used, c.n_latent, st));
     return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
                      ex, error);
@@ -2239,6 +2304,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                ExpertBytes(l.down_exps), s.ffn_c, 1, s.ids,
                                plan, nullptr, 0.0f, s.ffn_a, c.n_latent, f,
                                slots, n, st));
+    read_next_layer();
     HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
     return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
                      ex, error);
