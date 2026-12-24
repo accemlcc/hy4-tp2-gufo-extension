@@ -2122,3 +2122,27 @@ ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E95 baseline):
   tok/s (+0.82%); `hy4_dfly_profile` (320 rounds): `draft_ms` 6.66 -> 6.52 ms
   (**-2.2%**), `verify_ms` 78.30 -> 77.03 ms (**-1.62%**, -1.27 ms/step).
 Retained.
+
+## E100: LDS-staged cooperative KV loads in `MlaDecode` and `DflyAttnDecode` (2026-12-24)
+
+Cooperatively staged each 32-key FP16 KV chunk once into 36 KiB static LDS
+(16-byte coalesced `uint4` loads across 8 warps) in both `MlaDecode`
+(`VGPR = 91`, `W/EU = 16`, 0 spills) and multi-token `DflyAttnDecode<2, true>`
+(sharing staged KV across up to 8 block slots with `kHpw = 2`, dropping
+`VGPR = 240 -> 134`, `W/EU = 5 -> 10`, 0 spills). Passed `hy4flash.kernels`
+and `--passcheck 8` bit-exact (`0.0000` across all 42 layers).
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E99):
+- AR `n = 1` decode (`ctx=512`): A 5.0540 s (19.79 tok/s) -> B 5.0525 s
+  (19.80 tok/s, +0.05%, bit-exact)
+- AR `n = 1` decode (`ctx=4096`): A 5.1600 s (19.38 tok/s) -> B 5.2050 s
+  (19.21 tok/s, **-0.85%**, bit-exact)
+- DFly2.1 (`gufo serve`, all 4 prompts identical): `tool_three_events` 53.49 ->
+  52.62 tok/s (-1.63%), `prose_code` 30.29 -> 30.18 tok/s (-0.37%),
+  `btree_code` 30.61 -> 30.44 tok/s (-0.53%), `deep_ctx_code` (~3,200 tok)
+  28.27 -> 27.50 tok/s (**-2.72%**), aggregate 34.27 -> 33.85 tok/s (-1.25%);
+  `draft_ms` 6.62 -> 6.73 ms, `verify_ms` 75.36 -> 76.26 ms.
+
+On `gfx1151`, 36 KiB LDS + two `__syncthreads()` per 32-key chunk capped
+occupancy and serialized warps while the existing 0-LDS kernels already hit
+L1/L2/MALL on repeated KV rows with `kAttnUnroll = 4` latency hiding. Rejected.
