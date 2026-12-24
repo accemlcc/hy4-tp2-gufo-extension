@@ -1973,3 +1973,16 @@ avg 2.2245 s) vs B1 2.269 s (902.6 tok/s) / B2 2.272 s (901.2 tok/s, avg
 384 KiB of `fn` per token instead of amortizing `fn` across 8 tokens
 (`HcMixTokens<8>`) cost more than the saved `h` re-read, and also changed
 the FP32 reduction order. Rejected.
+
+## E92: INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill (2026-12-24)
+
+Replaced `dense_f16_kernel<Q8>` on full 128-token tiles with
+`dense_i8_q8_kernel`, quantizing each 32-element activation block to int8 in
+LDS and feeding Q8_0 int8 weights directly into
+`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` with per-block `dw * dx` FP32
+accumulation. ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm 2,048-token
+prefill): A1 2.221 s (921.9 tok/s) / A2 2.229 s (918.8 tok/s, avg 2.2250 s) vs
+B1 4.767 s (429.6 tok/s) / B2 4.769 s (429.4 tok/s, avg 4.7680 s, 2.14x
+slower). Holding both `int8_v iacc[8]` and `float8 acc[8]` alongside two
+`Q8Lane` structs spilled VGPRs heavily, and 8-bit activation quantization
+added ~3.5e-3 error in `hy4flash.kernels`. Rejected.
