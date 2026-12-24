@@ -1099,6 +1099,15 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     accept[s] = 1.0f;
     going[s] = counts[s] > 0;
   }
+  // In DFly2.1 (from_anchor_ && !has_ac_), the LM head reads each slot's own
+  // hidden b.xn[k - 1] (independent of previous drafted tokens) while only the
+  // rank-128 logit correction depends on prev. When drafting one session,
+  // compute the 113 MiB Q4_K prefix once across all remaining slots on the
+  // first slot that passes confidence instead of re-reading it per drafted
+  // token.
+  const bool batch_prefix = from_anchor_ && !has_ac_ && ns == 1;
+  bool precomputed_prefix = false;
+  std::uint32_t prefix_base_slot = 0;
   const std::size_t vstride = c.n_vocab;
   std::uint32_t total_drafted = 0;
   for (std::uint32_t k = 1; k <= max_count; ++k) {
@@ -1309,22 +1318,54 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     // table and argmax.
     Tensor prefix = head_;
     prefix.dims = {kHidden, head_rows_};
-    float* first = kept == 1 ? b.logits : b.prefix;
-    if (kept > 1 && b.prefix == nullptr) {
-      if (!DeviceAlloc(&b.prefix, std::size_t{kMaxSessions} * head_rows_,
-                       &allocations_))
-        return Fail(error, "hy4 dfly: head prefix allocation failed");
-      first = b.prefix;
-    }
-    if (!MatVec(prefix, hk_in, first, head_rows_, kHidden, kept, ex, error))
-      return false;
-    if (from_anchor_) {
+    if (batch_prefix) {
+      std::uint32_t rem = counts[0] - (k - 1);
+      if (total_budget > 0 && total_budget > total_drafted)
+        rem = std::min(rem, total_budget - total_drafted);
+      const float* slot_prefix = nullptr;
+      if (!precomputed_prefix && rem > 1) {
+        if (b.prefix == nullptr &&
+            !DeviceAlloc(&b.prefix, std::size_t{kMaxSessions} * head_rows_,
+                         &allocations_))
+          return Fail(error, "hy4 dfly: head prefix allocation failed");
+        if (!MatVec(prefix, b.xn + std::size_t{k - 1} * kHidden, b.prefix,
+                    head_rows_, kHidden, rem, ex, error))
+          return false;
+        precomputed_prefix = true;
+        prefix_base_slot = k - 1;
+      }
+      if (precomputed_prefix) {
+        slot_prefix =
+            b.prefix + std::size_t{(k - 1) - prefix_base_slot} * head_rows_;
+      } else {
+        if (!MatVec(prefix, hk_in, b.logits, head_rows_, kHidden, 1, ex, error))
+          return false;
+        slot_prefix = b.logits;
+      }
       Tensor lc = lc_out_;
       lc.dims = {kLcRank, head_rows_};
-      if (!MatVec(lc, b.low, b.lc_delta, head_rows_, kLcRank, kept, ex, error))
+      if (!MatVec(lc, b.low, b.lc_delta, head_rows_, kLcRank, 1, ex, error))
         return false;
-      HY4_CHECK(hy4_add(first, b.lc_delta, first,
-                        std::uint64_t{kept} * head_rows_, st));
+      HY4_CHECK(hy4_add(slot_prefix, b.lc_delta, b.logits, head_rows_, st));
+    } else {
+      float* first = kept == 1 ? b.logits : b.prefix;
+      if (kept > 1 && b.prefix == nullptr) {
+        if (!DeviceAlloc(&b.prefix, std::size_t{kMaxSessions} * head_rows_,
+                         &allocations_))
+          return Fail(error, "hy4 dfly: head prefix allocation failed");
+        first = b.prefix;
+      }
+      if (!MatVec(prefix, hk_in, first, head_rows_, kHidden, kept, ex, error))
+        return false;
+      if (from_anchor_) {
+        Tensor lc = lc_out_;
+        lc.dims = {kLcRank, head_rows_};
+        if (!MatVec(lc, b.low, b.lc_delta, head_rows_, kLcRank, kept, ex,
+                    error))
+          return false;
+        HY4_CHECK(hy4_add(first, b.lc_delta, first,
+                          std::uint64_t{kept} * head_rows_, st));
+      }
     }
     for (std::uint32_t r = 0; r < kept; ++r) {
       const std::uint32_t s = active[kept_j[r]];

@@ -2146,3 +2146,27 @@ ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E99):
 On `gfx1151`, 36 KiB LDS + two `__syncthreads()` per 32-key chunk capped
 occupancy and serialized warps while the existing 0-LDS kernels already hit
 L1/L2/MALL on repeated KV rows with `kAttnUnroll = 4` latency hiding. Rejected.
+
+## E101: Batched DFly2.1 LM head prefix across block slots (2026-12-24)
+
+In DFly2.1 (`from_anchor_ && !has_ac_`), the LM head reads each slot's own
+hidden `b.xn[k - 1]` (independent of previous drafted tokens) while only the
+rank-128 logit correction (`lc_out_`, 8.9 MB) depends on `prev`. Previously
+`Drafter::DraftBatch` (`runtime/hy4_dfly.cpp`) re-read the 113.25 MiB Q4_K
+`head_` prefix (`65536 x 3072`) serially once per drafted slot (~3-7x per
+round). For single-session drafting, the first slot that passes confidence now
+projects all remaining slots `k - 1 .. counts[0] - 1` through `head_` in one
+batched `MatVec` into the existing `b.prefix` buffer (zero extra VRAM,
+bit-exact via `split_gemv_kernel`), and later slots add only `lc_out_ * b.low`.
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (`gufo serve`, against E99; all 4
+prompts bit-identical with identical draft/accept counts `3.065104 / 1.984375`
+and `2.906250 / 1.832589`):
+- `tool_three_events`: 53.46 -> 54.82 tok/s (**+2.54%**)
+- `prose_code`: 30.28 -> 30.53 tok/s (**+0.84%**)
+- `btree_code`: 30.59 -> 30.88 tok/s (**+0.96%**)
+- `deep_ctx_code` (~3,200 tok): 28.26 -> 28.51 tok/s (**+0.90%**)
+- Aggregate: 34.26 -> 34.67 tok/s (**+1.21%**)
+- `hy4_dfly_profile`: `draft_ms` 6.59 -> 5.49 ms (**-16.6%**, -1.09 ms/round at
+  384 rounds; 6.62 -> 5.61 ms, **-15.3%** at 448 rounds).
+Retained.
