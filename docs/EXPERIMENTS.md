@@ -99,6 +99,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E91 | Single-pass fused hyper-connection boundary in prefill | rejected |
 | E92 | INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill | rejected |
 | E93 | Bucket-order routed MoE intermediate with coalesced 16-byte stores | rejected |
+| E94 | XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` | rejected |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2008,3 +2009,22 @@ gained less than 1% in ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
 The two extra barriers per half-tile offset most of the coalesced store gain
 while the K-loop's LDS bank conflicts and >32 KiB LDS occupancy cliff remained
 the dominant cost. Rejected.
+
+## E94: XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` (2026-12-24)
+
+Replaced `kPitch = 72` (`36.9 KiB` LDS) in `hy4_f16_mm.hip.cpp` with
+`kPitch = 64` (`32.0 KiB` LDS) using `chunk ^ (row & 7)` XOR swizzling:
+- Variant A (also replacing `permlanex16` in `frag(t)` with two direct
+  `ds_load_b128` loads): pushed `dense_f16_kernel<Q8>` from 188 to 196 VGPRs
+  (`W/EU = 8 -> 7`), regressing warm `pp2048` by -1.59% (A1 2.219 s / A2 2.225 s,
+  avg 2.2220 s vs B1 2.258 s / B2 2.257 s, avg 2.2575 s; bit-exact).
+- Variant B (keeping `other_half` in `frag(t)`): kept `dense_f16_kernel<Q8>` at
+  192 VGPRs (`W/EU = 8`), but pushed `routed_f16_kernel<Q6K>` from 191 to 196
+  VGPRs (`W/EU = 8 -> 7`), regressing warm `pp2048` by -0.43% (A1 2.221 s /
+  A2 2.227 s, avg 2.2240 s vs B1 2.233 s / B2 2.235 s, avg 2.2340 s;
+  bit-exact).
+
+With 16 waves/block (`4 waves/SIMD`), VGPRs already cap occupancy at 2
+blocks/WGP (73.8 KiB <= 128 KiB WGP LDS), so dropping LDS from 36.9 to 32.0 KiB
+cannot add a 3rd block/WGP while the swizzle address math pushed Q6K over the
+192-VGPR cliff. Rejected.
