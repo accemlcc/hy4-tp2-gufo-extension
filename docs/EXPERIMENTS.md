@@ -2078,3 +2078,23 @@ Replaced `SgemmNt<uint16_t>` with a two-term BF16 WMMA kernel
 behind the shared expert on `side_stream`, the exposed saving was under 1%
 while breaking `sgemm_nt_bf16 == sgemm_nt` bit-identity in `hy4flash.kernels`.
 Rejected.
+
+## E98: Split-K GEMV `S=1` zero-sync fast path and reduced slice counts (2026-12-24)
+
+Added a direct-write `S = 1` fast path to `split_gemv_kernel` (`hy4_gemv.hip.cpp`,
+bypassing `scratch.part`, `__threadfence()`, and `atomicAdd`, `VGPR = 50..56`,
+0 spills, `W/EU = 16`, `--passcheck 8` exact `0.0000`, `--batchcheck 10` 0/50
+diffs). Tested two slice policies on `Hy4.1-flash-Q4_K_M` + `DFly2.1`:
+- v1 (`m >= 3072 && k <= 3072 -> S = 1`, `m >= 3072 -> S = 2`, `k % 1024 != 0 ->
+  S = 2`, else `4`): AR `n = 1` decode regressed -3.22% in ABBA (A 5.0635 s /
+  19.75 tok/s -> B 5.2310 s / 19.12 tok/s) because `m = 3072` dropped from 768
+  blocks to 96-192 blocks across 40 CUs.
+- v2 (restricting `S = 1` to `m >= 8192 && k <= 3072` while keeping `S = 8` on
+  `m = 3072`): warm AR `n = 1` decode still slowed -1.18% (5.064 s -> 5.124 s),
+  and DFly2.1 ABBA (`gufo serve`) regressed on every prompt (`tool_three_events`
+  52.82 -> 52.42 tok/s, -0.75%; `prose_code` 31.86 -> 29.79 tok/s, -6.52%;
+  `btree_code` 30.82 -> 29.97 tok/s, -2.76%; aggregate 36.77 -> 35.52 tok/s,
+  -3.39%), with `draft_ms` increasing 6.65 -> 6.96 ms (+4.7%) and `verify_ms`
+  78.3 -> 78.9 ms. `scratch.part` fits in the 32 MiB MALL/L2, whereas cutting
+  grid size 8x (4096 -> 512 blocks) reduced memory-level parallelism.
+Rejected.
