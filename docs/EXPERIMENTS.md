@@ -2190,3 +2190,20 @@ DFly2.1's five attention layers kept `q_a`, `q_b`, `kv_a`, `linear_gate`, and
   `btree_code` (30.89 -> 31.20 tok/s, +1.03%), `prose_code` (30.54 -> 30.52),
   `deep_ctx_code` (28.52 -> 28.51), aggregate 34.68 -> 34.83 tok/s (+0.43%).
 Retained v2.
+
+## E103: `ScreenKernel` `kWaveRows = 8 -> 4` VGPR reduction (2026-12-24)
+
+Halved `ScreenKernel`'s rows per wave (`kWaveRows = 8 -> 4`, `kBlockRows = 64
+-> 32`, `hy4_head_screen.hip.cpp`) to drop register pressure from `256` VGPRs
+(`W/EU = 5`) to `143` (`<1>`, `<4>`, `W/EU = 10`) and `159` (`<8>`, `W/EU = 9`)
+with 0 spills. Passed `hy4flash.kernels` and produced bit-identical outputs.
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E102):
+- AR `n = 1` decode: A 5.0630 s (19.76 tok/s) -> B 5.0635 s (19.75 tok/s,
+  -0.03%, bit-exact)
+- DFly2.1 (`gufo serve`): `tool_three_events` 55.02 -> 55.12 tok/s (+0.18%,
+  A2 was 55.10), `prose_code` 30.52 -> 30.53 (+0.05%), `btree_code` 31.21 ->
+  31.21 (+0.01%), aggregate 36.88 -> 36.90 tok/s (+0.06%).
+
+Because `ScreenKernel` is already at ~90% of DRAM bandwidth roof (0.49 ms vs
+0.45 ms floor for 108 MB), doubling occupancy yielded noise-level change.
+Rejected.
