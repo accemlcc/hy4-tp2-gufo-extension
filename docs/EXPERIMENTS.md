@@ -2170,3 +2170,23 @@ and `2.906250 / 1.832589`):
 - `hy4_dfly_profile`: `draft_ms` 6.59 -> 5.49 ms (**-16.6%**, -1.09 ms/round at
   384 rounds; 6.62 -> 5.61 ms, **-15.3%** at 448 rounds).
 Retained.
+
+## E102: Quantize DFly2.1 `linear_gate` and `o_proj` to `Q4_K` (2026-12-24)
+
+DFly2.1's five attention layers kept `q_a`, `q_b`, `kv_a`, `linear_gate`, and
+`o_proj` in `Q8_0` (338 MB total, 76% of which is `linear_gate` + `o_proj` at
+258 MB) while FFN, fusion, correction, and `AttentiveCorrection` already used
+`Q4_K` (`runtime/hy4_dfly.cpp`).
+- v1 (all 5 attention matrices to `Q4_K`, -159 MiB VRAM): `draft_ms` dropped
+  5.48 -> 4.79 ms (-12.3%), but quantizing the softmax-sensitive `q_a`/`q_b`/
+  `kv_a` bottlenecks dipped acceptance -0.5% (`1.9844 -> 1.9740`, `1.8326 ->
+  1.8237`), leaving aggregate decode nearly flat (+0.19%, 34.67 -> 34.73 tok/s).
+- v2 (keep `q_a`/`q_b`/`kv_a` in `Q8_0`, quantize only `linear_gate` and
+  `o_proj` to `Q4_K`, **-121 MiB VRAM**, 258 -> 137 MB): acceptance matched
+  baseline to 6 decimal places (`1.984375` at 384 rounds, `1.832589` at 448
+  rounds), all 4 prompts stayed bit-identical, `draft_ms` dropped 5.48 ->
+  4.93 ms (**-10.1%**, -0.55 ms/round; 5.60 -> 5.06 ms at 448 rounds), and
+  ABBA decode improved on `tool_three_events` (54.82 -> 55.11 tok/s, +0.52%),
+  `btree_code` (30.89 -> 31.20 tok/s, +1.03%), `prose_code` (30.54 -> 30.52),
+  `deep_ctx_code` (28.52 -> 28.51), aggregate 34.68 -> 34.83 tok/s (+0.43%).
+Retained v2.

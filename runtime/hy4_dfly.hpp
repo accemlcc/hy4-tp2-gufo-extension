@@ -37,8 +37,8 @@ public:
   Drafter& operator=(const Drafter&) = delete;
 
   /// Loads the `model.dfly_layers.*` tensors of a safetensors file (BF16,
-  /// quantized on device to Q8_0 for attention and Q4_K for FFN, fusion and
-  /// correction) for `target`.
+  /// quantized on device to Q8_0 for attention Q/KV projections and Q4_K for
+  /// gate/output, FFN, fusion and correction) for `target`.
   [[nodiscard]] static std::unique_ptr<Drafter> Load(const std::string& path, Model& target,
                                                      std::string* error);
 

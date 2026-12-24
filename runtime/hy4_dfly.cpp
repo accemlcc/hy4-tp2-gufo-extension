@@ -464,8 +464,9 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
         matrix(a + "q_b_proj.weight", kHeads * kHeadK, kQLora, &l.q_b) &&
         matrix(a + "kv_a_proj_with_mqa.weight", kLatent, kHidden, &l.kv_a) &&
         vector(a + "kv_a_layernorm.weight", kKvLora, &l.kv_a_norm) &&
-        matrix(a + "linear_gate.weight", kHeads * kHeadV, kHidden, &l.gate) &&
-        matrix(a + "o_proj.weight", kHidden, kHeads * kHeadV, &l.o) &&
+        matrix(a + "linear_gate.weight", kHeads * kHeadV, kHidden, &l.gate,
+               true) &&
+        matrix(a + "o_proj.weight", kHidden, kHeads * kHeadV, &l.o, true) &&
         vector(a + "post_proj_norm.weight", kHidden, &l.post_proj_norm) &&
         vector(a + "learnable_sink_param", kHeads, &l.sinks) &&
         vector(p + "post_attention_layernorm.weight", kHidden, &l.ffn_norm) &&
