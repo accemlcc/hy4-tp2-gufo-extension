@@ -10,12 +10,14 @@ gufo_extension_target(
     extension.cpp
     probe.cpp
     runtime/hy4_config.cpp
+    runtime/pretokenizer.cpp
     runtime/tokenizer.cpp
     text_contract.cpp
     tool_calls.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
+    ICU::uc
 )
 
 if(TARGET gufo_hy4flash)

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "chat_template.hpp"
+#include "runtime/pretokenizer.hpp"
 #include "tool_calls.hpp"
 
 namespace {
@@ -492,7 +493,43 @@ void CheckDirectory() {
 
 }  // namespace
 
+// Pieces as tokenizer.json's own pre_tokenize_str gives them: a symbol or
+// punctuation run keeps its newlines, numbers split by three, and the classes
+// are Unicode's.
+void CheckPreTokenizer() {
+  using namespace std::string_view_literals;
+  using Pieces = std::vector<std::string_view>;
+  const std::pair<std::string_view, Pieces> cases[] = {
+      {""sv, {}},
+      {"x 🦉\n\n"sv, {"x", " 🦉\n\n"}},
+      {"café 東京 🦉\n\nName"sv, {"café", " ", "東京", " 🦉\n\n", "Name"}},
+      {"好的。\n\n第二，是"sv, {"好的", "。\n\n", "第二", "，", "是"}},
+      {"price €\n\n"sv, {"price", " €\n\n"}},
+      {"“quoted”\n\n"sv, {"“", "quoted", "”\n\n"}},
+      {"a1234"sv, {"a", "123", "4"}},
+      {"a  b"sv, {"a", " ", " b"}},
+      {"a\n\n  b"sv, {"a", "\n\n", " ", " b"}},
+      {"東京タワー・ア"sv, {"東京タワー", "・", "ア"}},
+      {"١٢٣٤"sv, {"١٢٣", "٤"}},
+      {"x²³"sv, {"x", "²³"}},
+      {"a\u00a0\u00a0b"sv, {"a", "\u00a0", "\u00a0b"}},
+      {"e\u0301\u0301x"sv, {"e\u0301\u0301x"}},
+      {"\0\0a"sv, {"\0"sv, "\0a"sv}},
+      {"end.\r\n\r\n"sv, {"end", ".\r\n\r\n"}},
+      {"#include <a.h>\n"sv, {"#include", " <", "a", ".h", ">\n"}},
+  };
+  for (const auto& [text, want] : cases)
+    Expect(hy4::PreTokenize(text) == want,
+           "pre-tokenizer pieces of \"" + std::string(text) + "\"");
+  // Bytes that are not UTF-8 stay in the text.
+  std::string joined;
+  for (const auto piece : hy4::PreTokenize("a\xff\xe4\xbd b\xc0\x80"sv))
+    joined += piece;
+  Expect(joined == "a\xff\xe4\xbd b\xc0\x80"sv, "invalid UTF-8 is kept");
+}
+
 int main() {
+  CheckPreTokenizer();
   CheckCanonicalizedSuffix(":opensource", "opensource");
   CheckCanonicalizedSuffix(":6124c78e", "angelslim");
   CheckCanonicalizedSuffix("", "empty-suffix");
