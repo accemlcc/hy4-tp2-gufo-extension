@@ -1948,3 +1948,15 @@ four int8 weights at a time directly into FMA stayed bit-identical in
 (`hy4_eval_probe`, 100 decode tokens after 512-token prompt):
 A1 5.061 s / A2 5.068 s (avg 5.0645 s, 19.75 tok/s) vs B1 5.064 s / B2 5.062 s
 (avg 5.0630 s, 19.75 tok/s, +0.03%). Rejected.
+
+## E90: Fused BF16 router GEMV and register-resident `Route` (2026-12-24)
+
+Replaced the 41 per-layer `GemvBf16Split` + `Route` pairs (`0.65 + 0.50 ms/tok`
+plus 41 launch gaps) with a single `hy4_route_bf16` launch using a last-block
+atomic finish and register-resident warp-shuffle top-k (`RouteFastBlock`).
+Verified bit-identical to `hy4_gemv_float(BF16)` + `hy4_route` in
+`hy4flash.kernels`. Measured flat in ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`,
+100 decode tokens after 512-token prompt): A1 5.061 s / A2 5.062 s (avg
+5.0615 s, 19.76 tok/s) vs B1 5.062 s / B2 5.060 s (avg 5.0610 s, 19.76 tok/s,
++0.01%); `ReadAhead(routed_down)` already overlaps `Route`'s window on
+`side_stream_`. Rejected.
