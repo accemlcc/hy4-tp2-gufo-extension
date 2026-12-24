@@ -72,9 +72,9 @@ cmake --build --preset release --parallel 4
 
 `gufo extension install` builds the extension against the Gufo you run, so it
 needs extension API 0.3.43 or later in the same 0.3 series (the pinned Gufo
-`main` `4d83997a` reports 0.3.84). The v0.35.0 release, and the `latest`
-container built from it, report API 0.3.20 and are rejected. Use the `edge`
-container, which follows `main`:
+`main` `b6f963cf` reports 0.3.138, the v0.44.0 release 0.3.122). Older
+releases such as v0.35.0 (API 0.3.20) are rejected. The `edge` container
+follows `main`:
 
 ```sh
 podman pull ghcr.io/gufo-org/toolboxes/gufo-runtime:edge
