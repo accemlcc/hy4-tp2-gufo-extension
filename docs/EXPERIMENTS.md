@@ -93,6 +93,12 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E85 | Chained decode launches | rejected |
 | E86 | Reading weights ahead in one-token passes | retained |
 | E87 | A screened LM head for greedy and sampled decoding | retained |
+| E88 | Screened LM head for `top_k`, `top_k + top_p`, and `min_p` | retained |
+| E89 | `GemvQ8_0Rows` token-count specialization and streaming unpack | rejected |
+| E90 | Fused BF16 router GEMV and register-resident `Route` | rejected |
+| E91 | Single-pass fused hyper-connection boundary in prefill | rejected |
+| E92 | INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill | rejected |
+| E93 | Bucket-order routed MoE intermediate with coalesced 16-byte stores | rejected |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -1986,3 +1992,19 @@ B1 4.767 s (429.6 tok/s) / B2 4.769 s (429.4 tok/s, avg 4.7680 s, 2.14x
 slower). Holding both `int8_v iacc[8]` and `float8 acc[8]` alongside two
 `Q8Lane` structs spilled VGPRs heavily, and 8-bit activation quantization
 added ~3.5e-3 error in `hy4flash.kernels`. Rejected.
+
+## E93: Bucket-order routed MoE intermediate with coalesced 16-byte stores (2026-12-24)
+
+In prefill `routed_f16_kernel`, writing gate/up SwiGLU outputs in contiguous
+bucket order (`begin + local_row`) via LDS staging and coalesced 16-byte stores
+(with `down` reading bucket order directly via `x_div = 0`) kept `Q4_K` at 168
+VGPRs and `Q6_K` at 192 VGPRs with 0 spills and passed `hy4flash.kernels`, but
+gained less than 1% in ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
+- `pp2048`: A1 2.224 s / A2 2.227 s (avg 2.2255 s, 920.15 tok/s) vs
+  B1 2.218 s / B2 2.220 s (avg 2.2190 s, 923.00 tok/s, +0.31%)
+- `pp4096`: A1 4.303 s / A2 4.306 s (avg 4.3045 s, 951.65 tok/s) vs
+  B1 4.300 s / B2 4.296 s (avg 4.2980 s, 952.95 tok/s, +0.14%)
+
+The two extra barriers per half-tile offset most of the coalesced store gain
+while the K-loop's LDS bank conflicts and >32 KiB LDS occupancy cliff remained
+the dominant cost. Rejected.
