@@ -102,6 +102,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E94 | XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` | rejected |
 | E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
 | E96 | `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs | rejected |
+| E97 | Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) | rejected |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2064,4 +2065,16 @@ Tested two MLA prefill changes on top of E95 (`hy4_kernels.hip.cpp`):
   (A1 2.189 s / A2 2.192 s, avg 2.1905 s vs B1 2.198 s / B2 2.196 s, avg
   2.1970 s): `MlaAbsorb` is bound by its ~5.4 GB output write traffic, so
   doubling WGP occupancy increased write contention and loop-body `wd` loads.
+Rejected.
+
+## E97: Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) (2026-12-24)
+
+Replaced `SgemmNt<uint16_t>` with a two-term BF16 WMMA kernel
+(`x = bf16(x_hi) + bf16(x_lo)`, separate `acc_hi`/`acc_lo` FP32 accumulators,
+`VGPR = 98`, `W/EU = 12`, `15 KiB` LDS, 0 spills). ABBA on warm `pp2048`
+(`Hy4.1-flash-Q4_K_M`, on top of E95): A1 2.190 s / A2 2.195 s (avg 2.1925 s,
+934.20 tok/s) vs B1 2.175 s / B2 2.172 s (avg 2.1735 s, 942.25 tok/s, +0.86%,
+-19 ms). Because `overlap_shared` already hides ~40 ms of the 60.5 ms routers
+behind the shared expert on `side_stream`, the exposed saving was under 1%
+while breaking `sgemm_nt_bf16 == sgemm_nt` bit-identity in `hy4flash.kernels`.
 Rejected.
