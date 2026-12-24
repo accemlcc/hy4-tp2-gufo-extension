@@ -574,27 +574,36 @@ bool Model::BuildHeadScreen(std::string* error) {
   const char* env = std::getenv("HY4_HEAD_SCREEN");
   const Tensor& w = weights_.output;
   const std::uint32_t rows = config_.n_vocab;
-  if ((env && std::strtol(env, nullptr, 10) == 0) || w.type != HY4_TYPE_BF16 ||
+  if ((env && std::string_view(env) == "0") || w.type != HY4_TYPE_BF16 ||
       config_.n_embd != HY4_HEAD_SCREEN_COLS || rows % 64 != 0 ||
       rows > HY4_HEAD_SCREEN_MAX_ROWS)
     return true;
   const std::uint64_t sketch_bytes = hy4_head_sketch_bytes(rows);
   const std::uint64_t scratch_bytes = hy4_head_screen_scratch_bytes(rows);
+  const std::uint64_t x_count = std::uint64_t{kVecMax} * config_.n_embd;
+  std::vector<void*> owned;
   std::uint8_t* sketch = nullptr;
-  std::uint8_t* scratch = nullptr;
-  if (!DeviceAlloc(&sketch, sketch_bytes, &allocations_) ||
-      !DeviceAlloc(&scratch, scratch_bytes, &allocations_) ||
-      !DeviceAlloc(&head_.x, std::uint64_t{kVecMax} * config_.n_embd,
-                   &allocations_))
+  if (!DeviceAlloc(&sketch, sketch_bytes, &owned))
     return Fail(error, "hy4: head screen allocation failed");
   if (hy4_head_sketch(static_cast<const std::uint16_t*>(w.data), rows, sketch,
                       stream_) != 0) {
+    (void)hipFree(sketch);
     std::fprintf(stderr, "hy4: the LM head has no sketch, reading it whole\n");
     return true;
   }
+  std::uint8_t* scratch = nullptr;
+  float* x = nullptr;
+  if (!DeviceAlloc(&scratch, scratch_bytes, &owned) ||
+      !DeviceAlloc(&x, x_count, &owned)) {
+    for (void* p : owned)
+      (void)hipFree(p);
+    return Fail(error, "hy4: head screen allocation failed");
+  }
+  allocations_.insert(allocations_.end(), owned.begin(), owned.end());
   head_.sketch = sketch;
   head_.scratch = scratch;
-  resident_bytes_ += sketch_bytes + scratch_bytes;
+  head_.x = x;
+  resident_bytes_ += sketch_bytes + scratch_bytes + x_count * sizeof(float);
   std::fprintf(stderr, "hy4: LM head screened (%.0f MiB sketch)\n",
                sketch_bytes / 1048576.0);
   return true;
