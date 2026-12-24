@@ -1104,13 +1104,34 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   for (std::uint32_t k = 1; k <= max_count; ++k) {
     if (total_budget > 0 && total_drafted >= total_budget)
       break;
+    // A forced token is the slot's draft whatever the heads say.
+    const auto take_forced = [&](std::uint32_t s) {
+      if (forced.empty() || k > forced[s].size())
+        return false;
+      prev[s] = forced[s][k - 1];
+      drafts[s]->push_back(prev[s]);
+      ++total_drafted;
+      return true;
+    };
     std::uint32_t active[kMaxSessions];
     std::uint32_t na = 0;
-    for (std::uint32_t s = 0; s < ns; ++s)
-      if (going[s] && k <= counts[s])
-        active[na++] = s;
-    if (na == 0)
+    bool any_forced = false;
+    for (std::uint32_t s = 0; s < ns; ++s) {
+      if (!going[s] || k > counts[s])
+        continue;
+      // Without AttentiveCorrection, a forced slot leaves no state for later
+      // slots, so skip its correction and confidence head.
+      if (!has_ac_ && take_forced(s)) {
+        any_forced = true;
+        continue;
+      }
+      active[na++] = s;
+    }
+    if (na == 0) {
+      if (any_forced)
+        continue;
       break;
+    }
     for (std::uint32_t j = 0; j < na; ++j) {
       io.prev[j] =
           prev[active[j]];  // read by the copy before the synchronization below
@@ -1206,15 +1227,6 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     }
     std::uint32_t kept_j[kMaxSessions];
     std::uint32_t kept = 0;
-    // A forced token is the slot's draft whatever the heads say.
-    const auto take_forced = [&](std::uint32_t s) {
-      if (forced.empty() || k > forced[s].size())
-        return false;
-      prev[s] = forced[s][k - 1];
-      drafts[s]->push_back(prev[s]);
-      ++total_drafted;
-      return true;
-    };
     if (has_confidence_) {
       // The confidence head: the chance the target accepts this slot's draft.
       float* conf = from_anchor_ ? b.conf_h : b.conf;
