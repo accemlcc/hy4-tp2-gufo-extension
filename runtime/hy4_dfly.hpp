@@ -15,12 +15,17 @@ namespace gufo::models::hy4_flash {
 ///
 /// One pass drafts a block of kBlock slots at positions a .. a + kBlock - 1:
 /// the anchor token (the one after the session's frontier a - 1) and mask
-/// tokens. Each of its five MLA layers attends to the block and to the
+/// tokens. Each of its five MLA layers attends causally to the block and to the
 /// target's latent rows of one sparse layer, at the positions that layer's
 /// indexer selected for the frontier. The target's final hidden at the
 /// frontier is fused into the anchor slot. Slot k >= 1 predicts the token at
 /// a + k through the target's LM head, after a correction conditioned on the
 /// token before it (the anchor, then the previous slot's draft).
+///
+/// DFly2.1 (Hy4.1 Flash) shifts the slots by one: slot k predicts the token at
+/// a + k + 1, so a block of seven drafts seven. The fused target hidden enters
+/// slots 0 to 2, and the correction is a low-rank term added to the LM head's
+/// logits instead of the hidden.
 class Drafter {
 public:
   static constexpr std::uint32_t kBlock = 8;
@@ -41,6 +46,8 @@ public:
   /// (Session::EnableTaps).
   [[nodiscard]] std::span<const std::uint32_t> TargetLayers() const { return target_layers_; }
   [[nodiscard]] std::uint32_t MaxDraftTokens() const { return block_size_ - 1; }
+  /// Whether the file held a DFly2.1 drafter.
+  [[nodiscard]] bool SamplesFromAnchor() const { return from_anchor_; }
   [[nodiscard]] bool HasConfidenceHead() const { return has_confidence_; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
 
@@ -79,6 +86,13 @@ private:
   std::vector<LayerWeights> layers_;
   Tensor fuse_enorm_, fuse_hnorm_, fuse_eh_, fuse_gate_;
   Tensor corr_hnorm_, corr_enorm_, corr_gate_, corr_up_, corr_down_;
+  // DFly2.1: slot k predicts from the anchor on, and the correction above
+  // (without corr_down_) ends in the low-rank term lc_out_ . (scale[slot]
+  // lc_down_ . swiglu), which the confidence head reads too.
+  bool from_anchor_ = false;
+  Tensor fuse_gate1_, fuse_gate2_;
+  Tensor lc_down_, lc_out_, lc_scale_;  // lc_scale_: [slots][rank], scale - 1
+  Tensor confidence_lc_w_;
   // Optional AttentiveCorrection (DFly2-B6).
   bool has_ac_ = false;
   Tensor ac_q_in_, ac_q_a_norm_, ac_q_b_, ac_kv_in_, ac_kv_a_norm_;
@@ -104,6 +118,7 @@ private:
   // session has its own table, up to kMaxSessions of them.
   struct Table {
     void* rows = nullptr;           // [table_capacity_] head rows
+    void* lc_rows = nullptr;        // DFly2.1: the same rows of lc_out_
     std::vector<std::int32_t> ids;  // token of each table row
     std::vector<std::uint8_t> in;   // [n_vocab]
     std::size_t synced = 0;         // history tokens the table covers

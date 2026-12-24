@@ -1399,9 +1399,9 @@ __global__ void __launch_bounds__(kAttnDv / 4)
 
 // DFly2 block MLA attention: all `n` queries in a block attend to every valid
 // indexed binary16 cache row sel[0..sel_count) (0 <= sel[j] <= limit) plus the
-// block's own `n` FP32 latent rows kva[0..n). Uses 8 splits so 8 tokens * 2
-// head groups * 8 splits = 128 workgroups saturate all CUs while partial
-// buffers stay within ~4 MiB.
+// block's own FP32 latent rows kva[0..t], for query t. Uses 8 splits so 8
+// tokens * 2 head groups * 8 splits = 128 workgroups saturate all CUs while
+// partial buffers stay within ~4 MiB.
 constexpr uint32_t kDflyAttnSplits = 8;
 constexpr uint32_t kDflyAttnHpw = 4, kDflyAttnWarps = 4,
                    kDflyAttnHeadsPerBlock = kDflyAttnHpw * kDflyAttnWarps;
@@ -1461,7 +1461,7 @@ __global__ void __launch_bounds__(kDflyAttnWarps * 32)
         kt = make_float2(0.0f, 0.0f);
       }
     } else {
-      valid = true;
+      valid = idx - sel_count <= t;
       const float* kr = kva + (uint64_t)(idx - sel_count) * kAttnDk;
       for (uint32_t i = 0; i < 4; ++i)
         kv[i] = *(const float4*)(kr + 128 * i + 4 * lane);

@@ -277,7 +277,8 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
 
 /* DFly2 block MLA attention: n queries q [n][heads][dk] attend to every valid
  * indexed binary16 cache row sel[j] (0 <= sel[j] <= limit, row sel[j] % ring)
- * for j < sel_count and to all n FP32 block latent rows kva [n][dk], with
+ * for j < sel_count and, for query t, to rows 0..t of the FP32 block latent
+ * rows kva [n][dk] (kva NULL: to none), with
  * learnable sinks [heads]. Same dk = 576, dv = 512, heads % 4 == 0 contract
  * as hy4_mla_attention; `work` holds hy4_dfly_attention_work(n, heads) floats.
  */

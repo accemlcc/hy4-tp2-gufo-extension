@@ -2540,7 +2540,7 @@ void TestDflyAttention() {
         rows.push_back(kr);
         mx = std::max(mx, sc.back());
       }
-      for (uint32_t j = 0; j < n; ++j) {
+      for (uint32_t j = 0; j <= t; ++j) {
         const float* kr = &kva[j * dk];
         double d = 0;
         for (uint32_t i = 0; i < dk; ++i)
