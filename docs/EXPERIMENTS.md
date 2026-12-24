@@ -101,6 +101,7 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E93 | Bucket-order routed MoE intermediate with coalesced 16-byte stores | rejected |
 | E94 | XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` | rejected |
 | E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
+| E96 | `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs | rejected |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -2049,3 +2050,18 @@ ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
 - Extending to `K = 8192 / 16384` (`attn_output`) slowed `pp2048` back to
   2.2020 s (+1.02%) due to 4.45 MiB per-block weight row span TLB pressure, so
   `regw_q8_kernel` is gated to `K <= 3072`. Retained.
+
+## E96: `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs (2026-12-24)
+
+Tested two MLA prefill changes on top of E95 (`hy4_kernels.hip.cpp`):
+- Enabling `MlaPrefill64<32>` on unselected sparse layers (`window == 0`) broke
+  chunk invariance at odd split positions (`--chunkcheck 399`: `max |dlogit|
+  1.9846`) because pairing two causal tokens introduces zero-probability WMMA
+  columns that flush signed zeros differently depending on token parity.
+- Isolating `MlaAbsorb` (unioned `xs`/`os` LDS `50.7 -> 33.8 KiB`, `wd` loaded
+  from L1, packed 8-byte rope stores, `amdgpu_waves_per_eu(8)` -> `232 -> 184`
+  VGPRs, 0 spills, bit-exact) measured -0.30% in ABBA on warm `pp2048`
+  (A1 2.189 s / A2 2.192 s, avg 2.1905 s vs B1 2.198 s / B2 2.196 s, avg
+  2.1970 s): `MlaAbsorb` is bound by its ~5.4 GB output write traffic, so
+  doubling WGP occupancy increased write contention and loop-body `wd` loads.
+Rejected.
