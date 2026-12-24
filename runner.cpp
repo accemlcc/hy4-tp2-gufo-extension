@@ -749,10 +749,18 @@ public:
         }
       } else {
         // No verify rows left to draft into: these plans make no DFly2
-        // attempt, so they must not count as a rejected round.
+        // attempt, so they must not count as a rejected round. Keep any
+        // grammar-forced proposals in `tokens`; empty plans become plain steps.
         const auto now = std::chrono::steady_clock::now();
         for (DecodePlan* plan : drafting) {
-          plan->draft_count = 0;
+          if (plan->draft_count != 0) {
+            plan->draft_count = 0;
+            if (plan->proposals.empty())
+              plan->plain = true;
+            else
+              plan->tokens.insert(plan->tokens.end(), plan->proposals.begin(),
+                                  plan->proposals.end());
+          }
           plan->t0 = now;
           plan->t1 = now;
         }
@@ -889,14 +897,20 @@ private:
       }
     }
     // DFly2 drafts on after forced tokens that leave room in its block.
-    const bool draft = allow_dfly && !anchor.stop && drafter_ &&
-                       (plan.proposals.empty() ||
-                        (plan.forced && plan.proposals.size() <
-                                            std::min<std::size_t>(
-                                                draft_tokens_, draft_room))) &&
-                       session.TapsReady() && draft_room > 0 &&
-                       !hy4.ShouldSkipDfly(dfly_adaptive_);
-    if (anchor.stop || (plan.proposals.empty() && !draft)) {
+    std::uint32_t draft_count = 0;
+    if (allow_dfly && !anchor.stop && drafter_ && session.TapsReady() &&
+        draft_room > 0 && !hy4.ShouldSkipDfly(dfly_adaptive_)) {
+      const auto cap = static_cast<std::uint32_t>(
+          std::min<std::size_t>(draft_tokens_, draft_room));
+      const std::uint32_t want =
+          drafter_->HasConfidenceHead()
+              ? cap
+              : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
+      if (plan.proposals.empty() ||
+          (plan.forced && plan.proposals.size() < want))
+        draft_count = want;
+    }
+    if (anchor.stop || (plan.proposals.empty() && draft_count == 0)) {
       plan.step.stop = anchor.stop;
       if (anchor.stop) {
         plan.step.terminal_logprobs = std::move(anchor.logprobs);
@@ -912,13 +926,7 @@ private:
     work.Accept(anchor.token);
     plan.step.selections.push_back(std::move(anchor));
 
-    if (draft) {
-      const auto cap = static_cast<std::uint32_t>(
-          std::min<std::size_t>(draft_tokens_, draft_room));
-      plan.draft_count = drafter_->HasConfidenceHead()
-                             ? cap
-                             : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
-    }
+    plan.draft_count = draft_count;
     plan.tokens = {anchor_token};
     if (plan.draft_count != 0)
       return plan;  // DraftPlans adds the proposals
@@ -1058,10 +1066,16 @@ private:
     if (profile_) {
       Profile& p = *profile_;
       p.rounds += 1;
-      (plan.copy.length != 0 ? p.copy_rounds : p.draft_rounds) += 1;
-      (plan.copy.length != 0 ? p.copied : p.drafted) += proposals.size();
-      (plan.copy.length != 0 ? p.copy_accepted : p.accepted) += kept - 1;
-      p.draft_s += std::chrono::duration<double>(plan.t1 - plan.t0).count();
+      if (plan.copy.length != 0) {
+        p.copy_rounds += 1;
+        p.copied += proposals.size();
+        p.copy_accepted += kept - 1;
+      } else if (plan.draft_count != 0) {
+        p.draft_rounds += 1;
+        p.drafted += proposals.size();
+        p.accepted += kept - 1;
+        p.draft_s += std::chrono::duration<double>(plan.t1 - plan.t0).count();
+      }
       p.verify_s += std::chrono::duration<double>(plan.t2 - plan.t1).count();
       if (p.rounds % 64 == 0) {
         const double draft_rounds = std::max<double>(1, p.draft_rounds);
