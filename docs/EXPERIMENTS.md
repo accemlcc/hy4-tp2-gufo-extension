@@ -2098,3 +2098,27 @@ diffs). Tested two slice policies on `Hy4.1-flash-Q4_K_M` + `DFly2.1`:
   78.3 -> 78.9 ms. `scratch.part` fits in the 32 MiB MALL/L2, whereas cutting
   grid size 8x (4096 -> 512 blocks) reduced memory-level parallelism.
 Rejected.
+
+## E99: Task-major `GemvQ8_0Rows` with scalar activation loads and prefetch (2026-12-24)
+
+Replaced the lane-major dynamic-LDS `GemvQ8_0Rows` and `GemvQ8_0PairRows`
+(`wk_b`, `wv_b`, DFly `lc_out` in `hy4_kernels.hip.cpp`) with a unified
+task-major `GemvQ8_0RowsBody<kWaves, kCols>` (`kWaves` in `{4, 6, 8}` matching
+`k / 32`, eliminating 25% idle lanes on `wk_b` `k = 192`, `kCols` in
+`{1, 2, 4, 8}`). Wave `w` processes blocks `w, w + kWaves, ...` across 32
+rows (lane = row) so activations are uniform across the wave (scalar loads,
+zero dynamic LDS staging), weights use packed 4-byte-aligned 128-bit loads
+with one-step prefetch, and 4-weight on-the-fly unpacking drops registers from
+`96` to `27 / 32 / 39 / 52` VGPRs (`W/EU = 16`, 0 spills). `hy4flash.kernels`
+passes bit-exact and `--passcheck 8` is exact (`32/32`, `max |dlogit| 0.0000`,
+`mean KL 0.00000`).
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E95 baseline):
+- AR `n = 1` decode (`hy4_eval_probe`, 100 tok): A 5.0620 s (19.76 tok/s) ->
+  B 5.0530 s (19.79 tok/s, +0.18%, bit-exact)
+- DFly2.1 (`gufo serve`): `tool_three_events` 52.96 -> 53.55 tok/s (**+1.11%**,
+  identical), `prose_code` 30.31 -> 30.33 tok/s (+0.04%, identical),
+  `btree_code` 30.28 -> 30.64 tok/s (**+1.18%**), aggregate 35.96 -> 36.26
+  tok/s (+0.82%); `hy4_dfly_profile` (320 rounds): `draft_ms` 6.66 -> 6.52 ms
+  (**-2.2%**), `verify_ms` 78.30 -> 77.03 ms (**-1.62%**, -1.27 ms/step).
+Retained.

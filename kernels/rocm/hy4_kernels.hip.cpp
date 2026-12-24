@@ -905,150 +905,135 @@ __global__ void GemvQ5_0PairGrouped(const BlockQ5_0* w1, const BlockQ5_0* w2,
 }
 
 // Rows of whole Q8_0 blocks, k a multiple of 64 (so rows start 4-byte
-// aligned): 8 lanes per row, lane l taking blocks l, l + 8, ... as nine
-// aligned words around the block (its scale in the first word's low or high
-// half), so a row is read in full 32-bit loads. A block's 32 rows share one
-// group, whose nt input rows are staged in LDS. Each token sums alone: the
-// same bits for any nt.
+// aligned): task-major layout where wave w handles blocks w, w + kWaves, ...
+// of 32 rows (lane = row). Each wave's activation block is uniform across all
+// 32 lanes (scalar loads, zero LDS input staging), weights are fetched with
+// 128-bit loads and prefetched one step ahead, and the wave partials reduce
+// in static LDS. kWaves depends only on k, so single- and multi-token passes
+// produce identical bits.
+struct __attribute__((packed, aligned(4))) U32x4 {
+  uint32_t a, b, c, d;
+};
+
 __device__ __forceinline__ void LoadQ8_0Words(const uint8_t* block, bool odd,
                                               uint32_t (&v)[9]) {
-  const auto* words = reinterpret_cast<const uint32_t*>(block - (odd ? 2 : 0));
-#pragma unroll
-  for (int i = 0; i < 9; ++i)
-    v[i] = words[i];
+  const uint8_t* p = block - (odd ? 2 : 0);
+  const U32x4 w0 = *reinterpret_cast<const U32x4*>(p);
+  const U32x4 w1 = *reinterpret_cast<const U32x4*>(p + 16);
+  v[0] = w0.a;
+  v[1] = w0.b;
+  v[2] = w0.c;
+  v[3] = w0.d;
+  v[4] = w1.a;
+  v[5] = w1.b;
+  v[6] = w1.c;
+  v[7] = w1.d;
+  v[8] = *reinterpret_cast<const uint32_t*>(p + 32);
 }
 
-// LDS stride of a 32-value input block: 36 floats, so the 8 lanes of a row
-// (blocks 0..7 of it) read 8 distinct 4-bank groups.
-constexpr uint32_t kRowsXStride = 36;
-
-__global__ void __launch_bounds__(kBlock)
-    GemvQ8_0Rows(const uint8_t* w, const float* x, float* y, uint32_t m,
-                 uint32_t k, uint32_t nt, uint64_t x_tok, uint64_t x_grp,
-                 uint64_t y_tok, uint64_t y_grp) {
-  extern __shared__ float xs[];  // [nt][k / 32][kRowsXStride]
-  const uint32_t g = blockIdx.y;
-  const uint32_t sub = threadIdx.x % 8;
-  const uint32_t row = blockIdx.x * (kBlock / 8) + threadIdx.x / 8;
+template<uint32_t kWaves, uint32_t kCols>
+__device__ __forceinline__ void GemvQ8_0RowsBody(
+    const uint8_t* __restrict__ w, const float* __restrict__ x,
+    float* __restrict__ y, uint32_t m, uint32_t k, uint32_t nt, uint32_t g,
+    uint64_t x_tok, uint64_t x_grp, uint64_t y_tok, uint64_t y_grp) {
+  __shared__ float red[kWaves > 1 ? kWaves - 1 : 1][kCols][32];
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t wave = __builtin_amdgcn_readfirstlane(threadIdx.x / 32);
+  const uint32_t row = blockIdx.x * 32 + lane;
   const uint32_t nb = k / 32;
   const uint8_t* base = w + ((uint64_t)g * m + min(row, m - 1)) * nb * 34;
-  // The first block's words are in flight while the inputs are staged.
-  uint32_t v[9] = {};
-  if (sub < nb)
-    LoadQ8_0Words(base + 34 * sub, sub & 1, v);
-  for (uint32_t i = threadIdx.x; i < nt * k; i += blockDim.x) {
-    const uint32_t t = i / k, c = i - t * k;
-    xs[(t * nb + c / 32) * kRowsXStride + c % 32] =
-        x[t * x_tok + g * x_grp + c];
-  }
-  __syncthreads();
-  float acc[kMaxTok] = {};
-  for (uint32_t b = sub; b < nb; b += 8) {
-    const bool odd = b & 1;  // the block starts 2 bytes into a word
-    if (b != sub)
-      LoadQ8_0Words(base + 34 * b, odd, v);
+  uint32_t next_v[9] = {};
+  if (wave < nb)
+    LoadQ8_0Words(base + 34 * wave, wave & 1, next_v);
+  float acc[kCols] = {};
+  for (uint32_t b = wave; b < nb; b += kWaves) {
+    const uint32_t bs = __builtin_amdgcn_readfirstlane(b);
+    uint32_t v[9];
+#pragma unroll
+    for (int i = 0; i < 9; ++i)
+      v[i] = next_v[i];
+    if (bs + kWaves < nb)
+      LoadQ8_0Words(base + 34 * (bs + kWaves), (bs + kWaves) & 1, next_v);
+    const bool odd = bs & 1;
     const uint16_t dh = odd ? (uint16_t)(v[0] >> 16) : (uint16_t)v[0];
     const float d = __half2float(__ushort_as_half(dh));
-    float q[32];
+    float sum[kCols] = {};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const uint32_t word =
           odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
+      const float q0 = (float)(int8_t)(word);
+      const float q1 = (float)(int8_t)(word >> 8);
+      const float q2 = (float)(int8_t)(word >> 16);
+      const float q3 = (float)(int8_t)(word >> 24);
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        q[4 * i + j] = (float)(int8_t)(word >> (8 * j));
+      for (uint32_t t = 0; t < kCols; ++t) {
+        if constexpr (kCols > 1)
+          if (t >= nt)
+            break;
+        const float* xp = x + t * x_tok + g * x_grp + bs * 32 + 4 * i;
+        sum[t] = fmaf(q0, xp[0], sum[t]);
+        sum[t] = fmaf(q1, xp[1], sum[t]);
+        sum[t] = fmaf(q2, xp[2], sum[t]);
+        sum[t] = fmaf(q3, xp[3], sum[t]);
+      }
     }
 #pragma unroll
-    for (uint32_t t = 0; t < kMaxTok; ++t) {
-      if (t >= nt)
-        break;
-      const float4* xv =
-          reinterpret_cast<const float4*>(xs + (t * nb + b) * kRowsXStride);
-      float sum = 0.0f;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float4 xx = xv[i];
-        sum += q[4 * i] * xx.x + q[4 * i + 1] * xx.y + q[4 * i + 2] * xx.z +
-               q[4 * i + 3] * xx.w;
-      }
-      acc[t] += d * sum;
+    for (uint32_t t = 0; t < kCols; ++t) {
+      if constexpr (kCols > 1)
+        if (t >= nt)
+          break;
+      acc[t] = fmaf(d, sum[t], acc[t]);
     }
   }
+  if constexpr (kWaves > 1) {
+    if (wave > 0) {
 #pragma unroll
-  for (uint32_t t = 0; t < kMaxTok; ++t) {
-    if (t >= nt)
-      break;
-    float s = acc[t];
+      for (uint32_t t = 0; t < kCols; ++t) {
+        if constexpr (kCols > 1)
+          if (t >= nt)
+            break;
+        red[wave - 1][t][lane] = acc[t];
+      }
+    }
+    __syncthreads();
+  }
+  if (wave == 0 && row < m) {
 #pragma unroll
-    for (int off = 4; off > 0; off >>= 1)
-      s += __shfl_xor(s, off, 8);
-    if (sub == 0 && row < m)
+    for (uint32_t t = 0; t < kCols; ++t) {
+      if constexpr (kCols > 1)
+        if (t >= nt)
+          break;
+      float s = acc[t];
+      if constexpr (kWaves > 1) {
+#pragma unroll
+        for (uint32_t wv = 1; wv < kWaves; ++wv)
+          s += red[wv - 1][t][lane];
+      }
       y[t * y_tok + g * y_grp + row] = s;
+    }
   }
 }
 
-__global__ void __launch_bounds__(kBlock)
-    GemvQ8_0PairRows(const uint8_t* w1, const uint8_t* w2, const float* x,
-                     float* y, uint32_t m, uint32_t k, uint32_t nt) {
-  extern __shared__ float xs[];  // [nt][k / 32][kRowsXStride]
+template<uint32_t kWaves, uint32_t kCols>
+__global__ void __launch_bounds__(kWaves * 32)
+    GemvQ8_0Rows(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                 float* __restrict__ y, uint32_t m, uint32_t k, uint32_t nt,
+                 uint64_t x_tok, uint64_t x_grp, uint64_t y_tok,
+                 uint64_t y_grp) {
+  GemvQ8_0RowsBody<kWaves, kCols>(w, x, y, m, k, nt, blockIdx.y, x_tok, x_grp,
+                                  y_tok, y_grp);
+}
+
+template<uint32_t kWaves, uint32_t kCols>
+__global__ void __launch_bounds__(kWaves * 32)
+    GemvQ8_0PairRows(const uint8_t* __restrict__ w1,
+                     const uint8_t* __restrict__ w2,
+                     const float* __restrict__ x, float* __restrict__ y,
+                     uint32_t m, uint32_t k, uint32_t nt) {
   const uint32_t which = blockIdx.y;
-  const uint8_t* w = which ? w2 : w1;
-  const uint32_t sub = threadIdx.x % 8;
-  const uint32_t row = blockIdx.x * (kBlock / 8) + threadIdx.x / 8;
-  const uint32_t nb = k / 32;
-  const uint8_t* base = w + (uint64_t)min(row, m - 1) * nb * 34;
-  uint32_t v[9] = {};
-  if (sub < nb)
-    LoadQ8_0Words(base + 34 * sub, sub & 1, v);
-  for (uint32_t i = threadIdx.x; i < nt * k; i += blockDim.x) {
-    const uint32_t t = i / k, c = i - t * k;
-    xs[(t * nb + c / 32) * kRowsXStride + c % 32] = x[(uint64_t)t * k + c];
-  }
-  __syncthreads();
-  float acc[kMaxTok] = {};
-  for (uint32_t b = sub; b < nb; b += 8) {
-    const bool odd = b & 1;
-    if (b != sub)
-      LoadQ8_0Words(base + 34 * b, odd, v);
-    const uint16_t dh = odd ? (uint16_t)(v[0] >> 16) : (uint16_t)v[0];
-    const float d = __half2float(__ushort_as_half(dh));
-    float q[32];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t word =
-          odd ? v[i + 1] : __builtin_amdgcn_alignbit(v[i + 1], v[i], 16);
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-        q[4 * i + j] = (float)(int8_t)(word >> (8 * j));
-    }
-#pragma unroll
-    for (uint32_t t = 0; t < kMaxTok; ++t) {
-      if (t >= nt)
-        break;
-      const float4* xv =
-          reinterpret_cast<const float4*>(xs + (t * nb + b) * kRowsXStride);
-      float sum = 0.0f;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float4 xx = xv[i];
-        sum += q[4 * i] * xx.x + q[4 * i + 1] * xx.y + q[4 * i + 2] * xx.z +
-               q[4 * i + 3] * xx.w;
-      }
-      acc[t] += d * sum;
-    }
-  }
-  const uint64_t y_tok = 2ull * m;
-#pragma unroll
-  for (uint32_t t = 0; t < kMaxTok; ++t) {
-    if (t >= nt)
-      break;
-    float s = acc[t];
-#pragma unroll
-    for (int off = 4; off > 0; off >>= 1)
-      s += __shfl_xor(s, off, 8);
-    if (sub == 0 && row < m)
-      y[t * y_tok + (which ? m : 0) + row] = s;
-  }
+  GemvQ8_0RowsBody<kWaves, kCols>(which ? w2 : w1, x, y + (which ? m : 0), m, k,
+                                  nt, 0, k, 0, 2ull * m, 0);
 }
 
 // --------------------------------------------------------------------- rope
@@ -3751,17 +3736,37 @@ int hy4_gemv_q8_0_grouped(const void* w, const float* x, float* y, uint32_t m, u
                           hipStream_t stream) {
   if (k % 32)
     return 1;
-  // Whole-block rows when rows start aligned and a group's inputs fit LDS.
-  const bool rows_ok =
-      k % 64 == 0 && m % (kBlock / 8) == 0 && (uintptr_t)w % 4 == 0 &&
-      (uint64_t)kMaxTok * (k / 32) * kRowsXStride * sizeof(float) <= 32768;
+  // Whole-block task-major rows when rows start 4-byte aligned.
+  const bool rows_ok = k % 64 == 0 && m % 32 == 0 && (uintptr_t)w % 4 == 0;
+  const uint32_t nb = k / 32;
+  auto launch_rows = [&]<uint32_t kWaves>(uint32_t t0, uint32_t nt) {
+    const dim3 grid(m / 32, groups);
+    const uint32_t threads = kWaves * 32;
+    const uint8_t* wp = (const uint8_t*)w;
+    const float* xp = x + t0 * x_tok;
+    float* yp = y + t0 * y_tok;
+    if (nt == 1)
+      GemvQ8_0Rows<kWaves, 1><<<grid, threads, 0, stream>>>(
+          wp, xp, yp, m, k, 1, x_tok, x_grp, y_tok, y_grp);
+    else if (nt == 2)
+      GemvQ8_0Rows<kWaves, 2><<<grid, threads, 0, stream>>>(
+          wp, xp, yp, m, k, 2, x_tok, x_grp, y_tok, y_grp);
+    else if (nt <= 4)
+      GemvQ8_0Rows<kWaves, 4><<<grid, threads, 0, stream>>>(
+          wp, xp, yp, m, k, nt, x_tok, x_grp, y_tok, y_grp);
+    else
+      GemvQ8_0Rows<kWaves, 8><<<grid, threads, 0, stream>>>(
+          wp, xp, yp, m, k, nt, x_tok, x_grp, y_tok, y_grp);
+  };
   for (uint32_t t0 = 0; t0 < n; t0 += kMaxTok) {
     const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
     if (rows_ok) {
-      GemvQ8_0Rows<<<dim3(m / (kBlock / 8), groups), kBlock,
-                     nt*(k / 32) * kRowsXStride * sizeof(float), stream>>>(
-          (const uint8_t*)w, x + t0 * x_tok, y + t0 * y_tok, m, k, nt, x_tok,
-          x_grp, y_tok, y_grp);
+      if (nb <= 4)
+        launch_rows.template operator()<4>(t0, nt);
+      else if (nb == 6)
+        launch_rows.template operator()<6>(t0, nt);
+      else
+        launch_rows.template operator()<8>(t0, nt);
       continue;
     }
     // Four rows per warp from two tokens on, as in hy4_gemv_float.
@@ -3787,10 +3792,8 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
     return 0;
   if (k % 32)
     return 1;
-  const bool rows_ok =
-      k % 64 == 0 && m % (kBlock / 8) == 0 && (uintptr_t)w1 % 4 == 0 &&
-      (uintptr_t)w2 % 4 == 0 &&
-      (uint64_t)kMaxTok * (k / 32) * kRowsXStride * sizeof(float) <= 32768;
+  const bool rows_ok = k % 64 == 0 && m % 32 == 0 && (uintptr_t)w1 % 4 == 0 &&
+                       (uintptr_t)w2 % 4 == 0;
   if (!rows_ok) {
     if (hy4_gemv_q8_0_grouped(w1, x, y, m, k, 1, n, k, 0, 2ull * m, 0,
                               stream) != 0)
@@ -3798,12 +3801,35 @@ int hy4_gemv_q8_0_pair_strided(const void* w1, const void* w2, const float* x,
     return hy4_gemv_q8_0_grouped(w2, x, y + m, m, k, 1, n, k, 0, 2ull * m, 0,
                                  stream);
   }
+  const uint32_t nb = k / 32;
+  auto launch_pair = [&]<uint32_t kWaves>(uint32_t t0, uint32_t nt) {
+    const dim3 grid(m / 32, 2);
+    const uint32_t threads = kWaves * 32;
+    const uint8_t* p1 = (const uint8_t*)w1;
+    const uint8_t* p2 = (const uint8_t*)w2;
+    const float* xp = x + (uint64_t)t0 * k;
+    float* yp = y + (uint64_t)t0 * 2 * m;
+    if (nt == 1)
+      GemvQ8_0PairRows<kWaves, 1>
+          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, 1);
+    else if (nt == 2)
+      GemvQ8_0PairRows<kWaves, 2>
+          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, 2);
+    else if (nt <= 4)
+      GemvQ8_0PairRows<kWaves, 4>
+          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, nt);
+    else
+      GemvQ8_0PairRows<kWaves, 8>
+          <<<grid, threads, 0, stream>>>(p1, p2, xp, yp, m, k, nt);
+  };
   for (uint32_t t0 = 0; t0 < n; t0 += kMaxTok) {
     const uint32_t nt = n - t0 < kMaxTok ? n - t0 : kMaxTok;
-    GemvQ8_0PairRows<<<dim3(m / (kBlock / 8), 2), kBlock,
-                       nt*(k / 32) * kRowsXStride * sizeof(float), stream>>>(
-        (const uint8_t*)w1, (const uint8_t*)w2, x + (uint64_t)t0 * k,
-        y + (uint64_t)t0 * 2 * m, m, k, nt);
+    if (nb <= 4)
+      launch_pair.template operator()<4>(t0, nt);
+    else if (nb == 6)
+      launch_pair.template operator()<6>(t0, nt);
+    else
+      launch_pair.template operator()<8>(t0, nt);
   }
   return Status();
 }
