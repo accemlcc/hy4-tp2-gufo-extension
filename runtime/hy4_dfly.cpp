@@ -800,12 +800,13 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
                          float min_accept,
                          std::span<std::vector<std::int32_t>* const> drafts,
                          std::string* error, std::uint32_t total_budget,
-                         float min_accept_first) {
+                         float min_accept_first,
+                         std::span<const std::vector<std::int32_t>> forced) {
   const auto ns = static_cast<std::uint32_t>(sessions.size());
   if (ns == 0)
     return true;
   if (ns > kMaxSessions || anchors.size() != ns || counts.size() != ns ||
-      drafts.size() != ns)
+      drafts.size() != ns || (!forced.empty() && forced.size() != ns))
     return Fail(error, "hy4 dfly: bad draft batch");
   const std::uint32_t B = block_size_;
   std::uint32_t max_count = 0;
@@ -1137,6 +1138,15 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     }
     std::uint32_t kept_j[kMaxSessions];
     std::uint32_t kept = 0;
+    // A forced token is the slot's draft whatever the heads say.
+    const auto take_forced = [&](std::uint32_t s) {
+      if (forced.empty() || k > forced[s].size())
+        return false;
+      prev[s] = forced[s][k - 1];
+      drafts[s]->push_back(prev[s]);
+      ++total_drafted;
+      return true;
+    };
     if (has_confidence_) {
       // The confidence head: the chance the target accepts this slot's draft.
       if (!MatVec(confidence_w_, b.hk, b.conf, 1, kHidden, na, ex, error))
@@ -1148,22 +1158,26 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
           (k == 1 && min_accept_first >= 0.0f) ? min_accept_first : min_accept;
       for (std::uint32_t j = 0; j < na; ++j) {
         const std::uint32_t s = active[j];
+        if (take_forced(s))
+          continue;
         accept[s] *= 1.0f / (1.0f + std::exp(-(io.conf[j] + confidence_b_)));
         if (accept[s] < slot_thr)
           going[s] = false;
         else
           kept_j[kept++] = j;
       }
-      if (kept == 0)
-        break;
     } else {
       for (std::uint32_t j = 0; j < na; ++j)
-        kept_j[kept++] = j;
+        if (!take_forced(active[j]))
+          kept_j[kept++] = j;
     }
+    if (kept == 0)
+      continue;  // every session took a forced token or stopped
     // If a shared verify-row budget caps this slot, keep the highest-confidence
     // sessions and stop the rest (kept <= kMaxSessions = 8).
     if (total_budget > 0 && total_drafted + kept > total_budget) {
-      const std::uint32_t allow = total_budget - total_drafted;
+      const std::uint32_t allow =
+          total_budget > total_drafted ? total_budget - total_drafted : 0;
       for (std::uint32_t a = 1; a < kept; ++a) {
         const std::uint32_t key = kept_j[a];
         const float key_acc = accept[active[key]];
@@ -1187,6 +1201,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
         kept_j[b] = key;
       }
     }
+    if (kept == 0)
+      continue;
     // Compact b.hk into b.hs when some sessions dropped out so the Q4_K head
     // GEMV runs over only the `kept` active rows.
     const float* hk_in = b.hk;

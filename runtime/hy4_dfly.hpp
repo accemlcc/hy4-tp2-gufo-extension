@@ -59,12 +59,15 @@ public:
   /// sessions when a slot would exceed the budget.
   /// When `min_accept_first` >= 0, slot 1 uses `min_accept_first` while
   /// subsequent slots use `min_accept` (negative uses `min_accept` for all).
+  /// `forced`, if any, holds each session's known next tokens (a grammar's):
+  /// they become its first drafts, and the slots after them follow from them.
   [[nodiscard]] bool DraftBatch(
       std::span<const Session* const> sessions,
       std::span<const std::int32_t> anchors,
       std::span<const std::uint32_t> counts, float min_accept,
       std::span<std::vector<std::int32_t>* const> drafts, std::string* error,
-      std::uint32_t total_budget = 0, float min_accept_first = -1.0f);
+      std::uint32_t total_budget = 0, float min_accept_first = -1.0f,
+      std::span<const std::vector<std::int32_t>> forced = {});
 
 private:
   struct LayerWeights;

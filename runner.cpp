@@ -840,12 +840,15 @@ private:
     std::uint32_t draft_count = 0;  // DFly2 drafts to ask for (DraftPlans)
     bool plain = false;    // the anchor alone: a one-token step
     std::size_t width = 1;
+    // The proposals are tokens the grammar forces; DFly2 may add to them.
+    bool forced = false;
     std::chrono::steady_clock::time_point t0, t1, t2;
   };
 
-  // Sample the anchor from the frontier and propose tokens after it: a
-  // prompt-lookup copy of the session's own tokens when the context repeats
-  // them, else DFly2's drafts; without either the step is a plain one.
+  // Sample the anchor from the frontier and propose tokens after it: those the
+  // request's grammar forces (a call's framing, schema keys), a prompt-lookup
+  // copy of the session's own tokens when the context repeats them, else
+  // DFly2's drafts; without any the step is a plain one.
   // At most `max_rows` tokens in all: a session sharing a pass with others
   // proposes at most its share of the pass's rows.
   DecodePlan PrepareDecode(TextRunnerState& state, std::size_t max_tokens,
@@ -874,9 +877,24 @@ private:
     if (!anchor.stop && copy_room > 0) {
       plan.copy = Copy(hy4, static_cast<std::int32_t>(anchor.token), work,
                        copy_room, &plan.proposals);
+      // Forced tokens replace a copy that leaves them or is no longer.
+      auto forced = ForcedTokens(work, anchor.token, copy_room);
+      if (!forced.empty() &&
+          (plan.proposals.size() <= forced.size() ||
+           !std::ranges::equal(
+               forced, std::span(plan.proposals).first(forced.size())))) {
+        plan.proposals = std::move(forced);
+        plan.copy = {};
+        plan.forced = true;
+      }
     }
-    const bool draft = allow_dfly && !anchor.stop && plan.proposals.empty() &&
-                       drafter_ && session.TapsReady() && draft_room > 0 &&
+    // DFly2 drafts on after forced tokens that leave room in its block.
+    const bool draft = allow_dfly && !anchor.stop && drafter_ &&
+                       (plan.proposals.empty() ||
+                        (plan.forced && plan.proposals.size() <
+                                            std::min<std::size_t>(
+                                                draft_tokens_, draft_room))) &&
+                       session.TapsReady() && draft_room > 0 &&
                        !hy4.ShouldSkipDfly(dfly_adaptive_);
     if (anchor.stop || (plan.proposals.empty() && !draft)) {
       plan.step.stop = anchor.stop;
@@ -902,9 +920,45 @@ private:
                              : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
     }
     plan.tokens = {anchor_token};
+    if (plan.draft_count != 0)
+      return plan;  // DraftPlans adds the proposals
     plan.tokens.insert(plan.tokens.end(), plan.proposals.begin(),
                        plan.proposals.end());
     return plan;
+  }
+
+  // The tokens the grammar forces after `anchor`, at most `room`. Gufo splits
+  // forced text at JSON punctuation, so never into Hy4's tags, whose names
+  // hold a colon: split it as the model writes it, after the anchor, and end
+  // with its last tag, as text past it may still join a longer token.
+  std::vector<std::int32_t> ForcedTokens(const sampling::SamplerState& work,
+                                         TextRunnerToken anchor,
+                                         std::size_t room) const {
+    constexpr std::size_t kForcedPieces = 64;
+    if (!work.HasConstraint())
+      return {};
+    sampling::SamplerState next = work;
+    next.Accept(anchor);
+    const auto pieces = next.DraftGrammarTokens(kForcedPieces);
+    if (pieces.empty())
+      return {};
+    std::string text;
+    for (const auto piece : pieces)
+      text += DecodeToken(static_cast<std::int32_t>(piece));
+    const auto first = static_cast<std::int32_t>(anchor);
+    auto tokens = tokenizer_->EncodeWithSpecials(DecodeToken(first) + text);
+    if (!tokens.empty() && tokens.front() == first)
+      tokens.erase(tokens.begin());
+    else
+      tokens = tokenizer_->EncodeWithSpecials(text);
+    while (!tokens.empty() && !tokenizer_->IsSpecial(tokens.back()))
+      tokens.pop_back();
+    if (tokens.size() > room)
+      tokens.resize(room);
+    const auto stop = std::ranges::find_if(
+        tokens, [this](std::int32_t token) { return IsStopToken(token); });
+    tokens.erase(stop, tokens.end());
+    return tokens;
   }
 
   // DFly2's drafts for the plans that draft, in one drafter pass for all of
@@ -915,12 +969,14 @@ private:
     std::vector<std::int32_t> anchors;
     std::vector<std::uint32_t> counts;
     std::vector<std::vector<std::int32_t>*> drafts;
+    std::vector<std::vector<std::int32_t>> forced;
     for (DecodePlan* plan : plans) {
       if (plan->draft_count == 0)
         continue;
       sessions.push_back(&plan->hy4->session());
       anchors.push_back(plan->tokens.front());
       counts.push_back(plan->draft_count);
+      forced.push_back(plan->proposals);
       drafts.push_back(&plan->proposals);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -929,7 +985,7 @@ private:
       const float first_thr =
           sessions.size() <= 2 ? min_accept_first_ : min_accept_;
       if (!drafter_->DraftBatch(sessions, anchors, counts, min_accept_, drafts,
-                                &error, total_budget, first_thr))
+                                &error, total_budget, first_thr, forced))
         throw std::runtime_error("Hy4 draft failed: " + error);
     }
     const auto t1 = std::chrono::steady_clock::now();
