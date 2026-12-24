@@ -10,7 +10,9 @@
 #include <gufo/ext/image.hpp>
 #include <gufo/ext/text.hpp>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -52,6 +54,8 @@ struct ImagePrompt {
   std::size_t shared_prefix_tokens = 0;
   /// Identity of all images.
   std::vector<std::uint8_t> cache_identity;
+  /// The encoder identity the image identities hash; Realign hashes it again.
+  std::string encoder_identity;
   /// Identity of the images starting before `token_count`.
   [[nodiscard]] std::span<const std::uint8_t> IdentityForPrefix(
       std::size_t token_count) const;
@@ -65,6 +69,18 @@ struct ImagePrompt {
                                              std::string_view encoder_identity,
                                              std::uint32_t max_context,
                                              ImageCache* cache = nullptr);
+
+/// `prompt` for `tokens`, another tokenization of its text that keeps its
+/// first `common` tokens and continues with its tokens from `seam` on at
+/// `aligned_seam` (TextPromptContext::Realigned): images from `seam` on move
+/// with it, images inside `[common, seam)` move in order to the pad runs
+/// `tokens` holds there, and the identities follow as PrepareImagePrompt would
+/// compute them. The caller moves the prefix token counts, which are zero
+/// here. Empty when an image straddles `common` or `seam` or its run is not
+/// found.
+[[nodiscard]] std::optional<ImagePrompt> Realign(
+    const ImagePrompt& prompt, std::span<const std::int32_t> tokens,
+    std::size_t common, std::size_t seam, std::size_t aligned_seam);
 
 }  // namespace gufo::models::hy4_flash
 

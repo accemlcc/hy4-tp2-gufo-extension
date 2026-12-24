@@ -149,7 +149,30 @@ private:
 // inside one, so a restore continues from text.
 class ImageContext final : public TextPromptContext {
 public:
-  std::shared_ptr<const ImagePrompt> prompt;
+  explicit ImageContext(std::shared_ptr<const ImagePrompt> images)
+      : prompt(std::move(images)) {
+    // Images extend the cache identity at their first row; a prefix ending
+    // at or before an image holds only the earlier images.
+    cache_identity = prompt->cache_identity;
+    for (const auto& image : prompt->images) {
+      const auto identity = prompt->IdentityForPrefix(image.span.first);
+      cache_prefixes.push_back(
+          {image.span.first, {identity.begin(), identity.end()}});
+    }
+  }
+  const std::shared_ptr<const ImagePrompt> prompt;
+  // The prompt's images moved to another tokenization of its text: the cache
+  // rewrites a replayed answer to the tokens the model generated for it.
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override {
+    const std::vector<std::int32_t> rewritten(tokens.begin(), tokens.end());
+    auto moved = Realign(*prompt, rewritten, common, seam, aligned_seam);
+    if (!moved)
+      return nullptr;
+    return std::make_shared<ImageContext>(
+        std::make_shared<const ImagePrompt>(std::move(*moved)));
+  }
   [[nodiscard]] std::size_t PrefillStop(std::size_t position,
                                         bool up) const override {
     for (const auto& image : prompt->images) {
@@ -478,21 +501,11 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(const ChatRequest& request) const override {
     if (HasImages(request)) {
-      // Images extend the cache identity at their first row; a prefix ending
-      // at or before an image holds only the earlier images.
       auto prompt = PrepareImages(request);
-      auto context = std::make_shared<ImageContext>();
-      context->cache_identity = prompt->cache_identity;
-      for (const auto& image : prompt->images) {
-        const auto identity = prompt->IdentityForPrefix(image.span.first);
-        context->cache_prefixes.push_back(
-            {image.span.first, {identity.begin(), identity.end()}});
-      }
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
       prepared.shared_prefix_tokens = prompt->shared_prefix_tokens;
-      context->prompt = std::move(prompt);
-      prepared.context = std::move(context);
+      prepared.context = std::make_shared<ImageContext>(std::move(prompt));
       return prepared;
     }
     // One tokenization: the stable frontier (what a following user turn

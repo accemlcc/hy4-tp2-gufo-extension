@@ -11,6 +11,7 @@ adapted here, not shared; changes to them are this repository's own.
 | `runtime/tokenizer.{hpp,cpp}` | `ds41-gufo-extension` `eb8ece9` (`runtime/tokenizer.cpp`) | the BPE merge loop |
 | `runtime/pretokenizer.{hpp,cpp}` | Gufo `b6f963cf` (`src/models/deepseek41flash/runtime/tokenizer.cpp`, #2228) | the DeepSeek3 pre-tokenizer with Unicode classes from ICU, which Hy4 declares; pieces are returned as views |
 | `runtime/hy4_vision_gemm.{hpp,cpp}` | Gufo `0a473ebf` (`src/models/embedding_gemma2/hip/blas.cpp`) | the hipBLASLt candidate timing; tuned once per shape at load and checked per row count, with a bias epilogue and accumulation (E61) |
+| `Realign` in `vision_prompt.{hpp,cpp}` | Gufo `45bd5134b` (`src/models/deepseek41flash/vision/prompt.cpp`, #2276) | moves a prompt's images to another tokenization of its text; the spans here exclude the start and end tokens |
 | `image_cache.{hpp,cpp}` | Gufo `0a473ebf` (`src/families/qwen/vision/image_cache.cpp`) | the prepared-image cache; keeps the pixel digest too (E62) |
 | `image_resize.{hpp,cpp}` | `gemma4-gufo-extension` `52af868` (`vision/resize.cpp`), from Gufo `83b764b4` (`src/core/image.cpp`) | antialiased bicubic RGB8 resize |
 | `FusedAttention` in `kernels/rocm/hy4_vision.hip.cpp` | `gemma4-gufo-extension` `52af868` (`vision/encoder.hip`) | scale folded into Q, FP32 output |

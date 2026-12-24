@@ -34,6 +34,10 @@ Built on Gufo v0.45.0; needs extension API 0.3.93 or later.
   `tokenizer.json`.
 - **Fixed:** tokens a grammar forces are kept when drafting is skipped or
   capped.
+- **Fixed:** the first image in a conversation no longer prefills earlier
+  replies again when their text tokenizes differently from the tokens the model
+  generated. A 38,763-token coding session had prefilled 34,202 tokens (42 s)
+  at its first screenshot.
 - **Documentation:** one benchmark card per model, with the settings Gufo's
   registry asks for; the README lists the tested builds and drafters.
 

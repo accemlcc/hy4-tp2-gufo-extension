@@ -31,6 +31,24 @@ void HashText(crypto::Sha256Hasher& hash, std::string_view text) {
       {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
 }
 
+crypto::Sha256Hasher StartIdentity(std::string_view encoder_identity) {
+  crypto::Sha256Hasher identity;
+  // v2: an image enters as the SHA-256 of its pixels, not the pixels.
+  HashText(identity, "hy4-image-bicubic-rgb8-f32-v2");
+  HashText(identity, encoder_identity);
+  return identity;
+}
+
+// Appends an image to the prompt's identity and to its images.
+void AddImage(ImagePrompt& prompt, crypto::Sha256Hasher& identity,
+              std::shared_ptr<const PreparedImage> image, ImageSpan span) {
+  HashU32(identity, span.first);
+  HashU32(identity, image->pixels.width);
+  HashU32(identity, image->pixels.height);
+  identity.Update(image->digest);
+  prompt.images.push_back({std::move(image), span, identity.Digest()});
+}
+
 std::int32_t SingleToken(const Tokenizer& tokenizer,
                          std::string_view spelling) {
   const auto tokens = tokenizer.EncodeWithSpecials(spelling);
@@ -123,10 +141,8 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
     }
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
-  crypto::Sha256Hasher identity;
-  // v2: an image enters as the SHA-256 of its pixels, not the pixels.
-  HashText(identity, "hy4-image-bicubic-rgb8-f32-v2");
-  HashText(identity, encoder_identity);
+  prompt.encoder_identity = encoder_identity;
+  auto identity = StartIdentity(encoder_identity);
 
   // Image parts in render order: messages in order, each by offset.
   std::vector<const ext::ChatMessage::ImagePart*> parts;
@@ -162,16 +178,59 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
     prompt.tokens.push_back(start);
     prompt.tokens.insert(prompt.tokens.end(), span.Rows(), pad);
     prompt.tokens.push_back(end);
-    HashU32(identity, span.first);
-    HashU32(identity, pixels.width);
-    HashU32(identity, pixels.height);
-    identity.Update(image->digest);
-    prompt.images.push_back({std::move(image), span, identity.Digest()});
+    AddImage(prompt, identity, std::move(image), span);
   }
   append(std::string_view(text).substr(cursor));
   const auto digest = identity.Finish();
   prompt.cache_identity.assign(digest.begin(), digest.end());
   return prompt;
+}
+
+std::optional<ImagePrompt> Realign(const ImagePrompt& prompt,
+                                   std::span<const std::int32_t> tokens,
+                                   std::size_t common, std::size_t seam,
+                                   std::size_t aligned_seam) {
+  ImagePrompt out;
+  out.tokens.assign(tokens.begin(), tokens.end());
+  out.encoder_identity = prompt.encoder_identity;
+  auto identity = StartIdentity(prompt.encoder_identity);
+  const auto replaced = tokens.first(std::min(aligned_seam, tokens.size()));
+  std::size_t from = common;  // where the next replaced image may begin
+  for (const auto& image : prompt.images) {
+    const std::size_t rows = image.span.Rows();
+    const std::int32_t pad = prompt.tokens.at(image.span.first);
+    std::size_t first = image.span.first;
+    if (first >= seam) {
+      first = first - seam + aligned_seam;
+    } else if (first + rows > common) {
+      if (first < common || first + rows > seam)
+        return std::nullopt;
+      // The next run of exactly the image's rows.
+      const auto is_pad = [&](std::int32_t token) { return token == pad; };
+      auto run = replaced.begin() +
+                 static_cast<std::ptrdiff_t>(std::min(from, replaced.size()));
+      auto end = run;
+      do {
+        run = std::find_if(end, replaced.end(), is_pad);
+        end = std::find_if_not(run, replaced.end(), is_pad);
+      } while (run != replaced.end() &&
+               static_cast<std::size_t>(end - run) != rows);
+      if (run == replaced.end())
+        return std::nullopt;
+      first = static_cast<std::size_t>(run - replaced.begin());
+      from = first + rows;
+    }
+    if (first + rows > tokens.size() ||
+        std::ranges::count(tokens.subspan(first, rows), pad) !=
+            static_cast<std::ptrdiff_t>(rows))
+      return std::nullopt;
+    ImageSpan span = image.span;
+    span.first = static_cast<std::uint32_t>(first);
+    AddImage(out, identity, image.image, span);
+  }
+  const auto digest = identity.Finish();
+  out.cache_identity.assign(digest.begin(), digest.end());
+  return out;
 }
 
 }  // namespace gufo::models::hy4_flash
