@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (unreleased)
+## 0.6.0 (2026-12-25)
 
 Built on Gufo v0.45.0; needs extension API 0.3.93 or later.
 
@@ -38,6 +38,10 @@ Built on Gufo v0.45.0; needs extension API 0.3.93 or later.
   replies again when their text tokenizes differently from the tokens the model
   generated. A 38,763-token coding session had prefilled 34,202 tokens (42 s)
   at its first screenshot.
+- **Known limitation:** on EXL3 with `DFly2-B6`, 3 or more simultaneous users can
+  be slower than without a drafter (4 users on prose: 33.5 instead of 61.4
+  tok/s), because passes longer than 8 tokens are slow. Earlier releases have
+  the same limit; one and two users are not affected.
 - **Documentation:** one benchmark card per model, with the settings Gufo's
   registry asks for; the README lists the tested builds and drafters.
 

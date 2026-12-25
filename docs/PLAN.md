@@ -246,7 +246,7 @@ These are judgment calls made without the maintainer; revisit any of them.
     state. Window-row components for the SWA rings would make checkpoints
     smaller and are a later change.
 13. **Default serving context 32,768** when `--context` is absent: the native
-    context would take 7 GiB of latent rows per session.
+    context would take 15 GiB of latent rows and indexer keys per session.
 14. **Tool arguments are typed by the scanner.** Hy4's `<arg_value>` carries no
     type and a registered dialect's scanner gets no schema, so a value that
     parses as non-string JSON is typed and anything else is a string. A
