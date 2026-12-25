@@ -18,6 +18,10 @@ Based on [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-ex
 `v0.6.0` (upstream maintainer: Francesco Moca, [@franzmoca](https://github.com/franzmoca)),
 adding `TP=2` support and `IQ4_NL` / `Q8_0` Engram dequantization kernels.
 
+![Interactive December cat window scene written by Hy4.1 Flash TP=2](docs/cat-tp2.jpg)
+
+*One prompt, one cat.* Hy4.1 Flash `Q4_K_M` + DFly2.1 + BF16 Vision on two Strix Halo machines (`hy4flash_tp2 0.1.1`, `TP=2` over USB4 RDMA) wrote this 1,435-line interactive canvas scene at **49 tok/s** (21.6K tokens), averaging **45 tok/s** decode (**37 tok/s** incl. prefill) across 24 agent turns, 8 screenshots (up to 69K context), and 41.7K generated tokens in **19 min** active LLM time (~33% faster decode than `TP=1` on one box: 34 tok/s decode, 26 min).
+
 ## Benchmarks: Hy4.1 Flash `Q4_K_M` + DFly2.1 + Vision (TP=2 vs TP=1)
 
 Measured on two Strix Halo (`gfx1151`, 128 GB) machines over USB4 RDMA (`--tp-transport tcp`, `256K` context, `4` sessions, AngelSlim `Q4_K_M` + DFly2.1 + BF16 Vision):
