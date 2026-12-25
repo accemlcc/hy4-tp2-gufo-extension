@@ -18,6 +18,23 @@ Based on [franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-ex
 `v0.6.0` (upstream maintainer: Francesco Moca, [@franzmoca](https://github.com/franzmoca)),
 adding `TP=2` support and `IQ4_NL` / `Q8_0` Engram dequantization kernels.
 
+## Benchmarks: Hy4.1 Flash `Q4_K_M` + DFly2.1 + Vision (TP=2 vs TP=1)
+
+Measured on two Strix Halo (`gfx1151`, 128 GB) machines over USB4 RDMA (`--tp-transport tcp`, `256K` context, `4` sessions, AngelSlim `Q4_K_M` + DFly2.1 + BF16 Vision):
+
+| Metric | TP=1 (1 box) | **TP=2 (2 boxes, BF16 AllReduce)** | Speedup |
+| --- | ---: | ---: | ---: |
+| **PP** — 16K cold prompt (16,676 tok) | 842 tok/s (19.8 s) | **859 tok/s** *(969 first 2K chunk; 19.6 s)* | +2% |
+| **PP** — 16K warm cache hit (16,684/16,704) | — | **0.31 s TTFT** | live hit |
+| **TG** — Thinking + code (`temp=0.6`, 1024 tok) | 32.9 tok/s | **45.4 tok/s** *(peak 77.4)* | **+38%** |
+| **TG** — Pure code (greedy, 1024 tok) | 48.2 tok/s | **67.9 tok/s** *(peak 94.7)* | **+41%** |
+| **TG** — Tool call (`write_file`, greedy) | 44.7 tok/s | **66.5 tok/s** *(peak 86.9)* | **+49%** |
+| **TG** — Vision cold / warm (256x256 PNG) | 32.1 / 30.8 tok/s (0.94 s TTFT) | **43.6 / 45.4 tok/s** (**0.48 s** TTFT) | **+36–47%** |
+| **TG** — 4x concurrent batch (`batched-w4`) | — | **93.1 tok/s** aggregate *(~107 peak)* | 4-way active |
+| **Memory** — Resident backbone per box | 90.8 GiB | **46.5 GiB** | **-49% RAM** |
+
+*Note: PP is compute-bound (throttled to the slower box's power cap in TP=2, plus 2,048-token chunked RDMA host staging when `--sessions 4` leaves idle slots); TG is bandwidth-bound and scales cleanly (+38% to +49%). Greedy replies are bit-exact repeatable across cached runs.*
+
 ## Model files
 
 Hy4.1 Flash has Hy4 Flash's architecture with retrained weights. Use each
@@ -25,12 +42,12 @@ drafter and vision sidecar with the model version it was made for.
 
 | Model | Build | Resident | Notes |
 | --- | --- | ---: | --- |
-| Hy4.1 Flash | [AngelSlim `Q4_K_M`](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | 90.8 GiB | GGUF, FP8 Engram |
-| Hy4 Flash | [turboderp EXL3 `sc_4.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3) | 76.1 GiB | safetensors directory, 8-bit EXL3 Engram |
+| Hy4.1 Flash | [AngelSlim `Q4_K_M`](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) | **46.5 GiB/box (TP=2)** · 90.8 GiB (TP=1) | GGUF, FP8 Engram (TP=2 & TP=1) |
+| Hy4 Flash | [turboderp EXL3 `sc_4.00bpw`](https://huggingface.co/turboderp/Hy4-flash-exl3) | 76.1 GiB (TP=1 only) | safetensors directory, 8-bit EXL3 Engram |
 
 | Drafter (`--dfly-model`) | For | Resident |
 | --- | --- | ---: |
-| DFly2.1, `model-00132-of-00132.safetensors` of [Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash) | Hy4.1 Flash | about 0.7 GiB |
+| DFly2.1, `model-00132-of-00132.safetensors` of [Tencent's checkpoint](https://huggingface.co/tencent/Hy4.1-flash) | Hy4.1 Flash | ~0.9 GiB |
 | [AngelSlim `DFly2-B6`](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6) | Hy4 Flash | 2.0 GiB |
 | DFly2, `model-00148-of-00148.safetensors` of [Tencent's checkpoint](https://huggingface.co/tencent/Hy4-flash) | Hy4 Flash | 0.85 GiB |
 
@@ -38,35 +55,9 @@ Images need the BF16 vision sidecar of the same model version, from the
 Xylolabs GGUF repositories (`mmproj-Hy4.1-flash-BF16.gguf`,
 `mmproj-Hy4-flash-BF16.gguf`).
 
-The Engram table (33 to 65 GB, depending on the build) is read from disk while
-serving, so keep it on a fast SSD. It must sit beside the first GGUF shard, or
-be the `ngram_embedding.safetensors` of an EXL3 directory. EXL3 loads with
-trellis widths of 2 to 8 bits.
-
-### Earlier tested builds
-
-These Hy4 Flash GGUFs were tested with earlier releases and are still
-supported, but were not tested again for 0.6.0. Their speeds are from the
-0.4.0 comparison, for one user without a drafter.
-
-| Build | Resident | Prefill `pp2048` | Decode | Notes |
-| --- | ---: | ---: | ---: | --- |
-| [Xylolabs `Q4_K_M`](https://huggingface.co/Xylolabs/Hy4-flash-GGUF) | 91.1 GiB | 909 tok/s | 18.7 tok/s | the first target build; FP8 Engram |
-| [AngelSlim `Q4_K_M`](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) | 90.8 GiB | not measured | not measured | BF16 LM head; its extra draft layer stays on disk |
-| [bartowski `Q4_K_L`](https://huggingface.co/bartowski/Hy4-flash-GGUF) | 98.7 GiB | 911 tok/s | 18.8 tok/s | imatrix, `Q5_0` Engram |
-
-Comparisons between them, EXL3 and the drafters are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md), and their perplexity in
-[docs/QUALITY.md](docs/QUALITY.md).
-
-bartowski's builds quantize the Engram table to `Q5_0`, which costs 1 to 7%
-perplexity ([docs/QUALITY.md](docs/QUALITY.md)). To use Xylolabs' FP8 table
-instead, for no extra memory:
-
-```sh
-python3 tools/engram_split.py Hy4-flash-Q4_K_M-00002-of-00002.gguf \
-  Hy4-flash-Q4_K_L-00002-of-00005.gguf --shard 2 --of 5
-```
+The Engram table (33 to 65 GB, depending on the build; supports `F8_E4M3`,
+`Q5_0`, `IQ4_NL`, `Q8_0`, and EXL3) is read from disk while serving, so keep it
+on a fast SSD beside the first GGUF shard on both machines.
 
 ## Build with Gufo
 
@@ -138,17 +129,6 @@ extension store stays untouched.)
 **Keep `--tp-transport tcp`** on both ranks so high-frequency control/cache
 messages stay on the LAN while tensor AllReduces run over USB4 RDMA (avoids a
 PSN-leak stall in the `donnerkeule` USB4 RDMA driver under sustained load).
-
-### Verified Hy4.1 Flash `Q4_K_M` + DFly2.1 + Vision (TP=2 vs TP=1)
-
-| Workload | TP=1 (1 box) | **TP=2 (2 boxes, BF16 AllReduce)** | Speedup |
-| --- | ---: | ---: | ---: |
-| Thinking + code (`temp=0.6`) | 32.9 tok/s | **45.4 tok/s** *(peak 77.4)* | **+38%** |
-| Pure code (greedy) | 48.2 tok/s | **67.9 tok/s** *(peak 94.7)* | **+41%** |
-| Tool call (`write_file`, greedy) | 44.7 tok/s | **66.5 tok/s** *(peak 86.9)* | **+49%** |
-| Vision cold / warm (256x256 PNG) | 32.1 / 30.8 tok/s | **43.6 / 45.4 tok/s** (`0.48 s` TTFT) | **+36–47%** |
-| 4x concurrent batch (`batched-w4`) | — | **93.1 tok/s** aggregate *(~107 peak)* | 4-way active |
-| Resident backbone per box | 90.8 GiB | **46.5 GiB** | **-49% RAM** |
 
 - **Context:** 32,768 tokens per session unless `--context` says otherwise. The
   model's full 1,048,576 tokens fit on a 128 GB Strix Halo beside the drafter
