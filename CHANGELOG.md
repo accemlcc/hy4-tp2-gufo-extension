@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.1 (2026-12-25)
+
+- **Fixed multi-image TP=2 prefill across 4096-token checkpoint boundaries:**
+  In Gufo `v0.45.0`, `TpRequestContext` does not forward `PrefillStop`, so grid
+  checkpoints (every `4096` tokens) can slice `prompt` right through an image
+  span (previously failing with HTTP 500 `Hy4 prefill cannot split indivisible
+  image span within scheduler window` in long multi-screenshot agent sessions).
+  `StepTokens` now falls back to evaluating partial image slices within the
+  scheduler frontier and budget, leveraging `Session::PrepareRows`'s native
+  `copy.offset` slicing, deferred `rope_delta_` advancement at `span.End()`,
+  `ContinuationAdapter` `rope_delta`/`group_rope` checkpointing, and
+  per-image-start `cache_prefixes` keying — with zero changes required to
+  vanilla Gufo `v0.45.0`.
+
 ## 0.1.0 (2026-12-25)
 
 Initial standalone `hy4flash_tp2` release, built on upstream

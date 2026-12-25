@@ -854,26 +854,32 @@ public:
     hy4.ResetDflyTracker();
   }
 
-  // The tokens a step from `offset` takes: at most max_input_tokens, never
-  // ending inside an image (it stops before the image, or takes the whole
-  // image when it starts there).
+  // The tokens a step from `offset` takes: at most max_input_tokens (and
+  // within `prompt`). Prefers not ending mid-image (stops before an image, or
+  // takes the whole image when it fits); falls back to splitting the image
+  // span when the scheduler frontier or step budget cuts through it (e.g.
+  // Gufo 0.45.0 TP=2 grid checkpoints whose TpRequestContext does not forward
+  // PrefillStop, or images wider than max_input_tokens). Session::PrepareRows
+  // handles partial image spans natively via copy.offset and deferred
+  // rope_delta_ updates at span.End().
   [[nodiscard]] static std::size_t StepTokens(
       const Hy4TextRunnerState& hy4, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) {
-    std::size_t consumed =
+    const std::size_t limit =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
+    std::size_t consumed = limit;
     if (const auto& images = hy4.images()) {
       for (const auto& span : images->Spans()) {
         const std::size_t end = offset + consumed;
-        if (end > span.first && end < span.End())
-          consumed = (span.first > offset ? span.first : span.End()) - offset;
+        if (end > span.first && end < span.End()) {
+          if (span.first > offset) {
+            consumed = span.first - offset;
+          } else if (span.End() - offset <= limit) {
+            consumed = span.End() - offset;
+          }
+          break;
+        }
       }
-    }
-    if (consumed == 0 || offset + consumed > prompt.size() ||
-        consumed > max_input_tokens) {
-      throw std::runtime_error(
-          "Hy4 prefill cannot split indivisible image span within scheduler "
-          "window");
     }
     return consumed;
   }
@@ -916,6 +922,8 @@ public:
       throw std::logic_error("Hy4 prefill has no remaining input");
     const std::size_t consumed =
         StepTokens(hy4, prompt, offset, max_input_tokens);
+    if (consumed == 0)
+      throw std::logic_error("Hy4 prefill budget is zero");
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();

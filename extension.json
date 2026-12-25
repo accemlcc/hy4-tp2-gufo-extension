@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "hy4flash_tp2",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": ">= 0.3.138, < 0.3.139",
   "entry": "hy4flash_tp2_register",
   "registration_target": "gufo_hy4flash_tp2",

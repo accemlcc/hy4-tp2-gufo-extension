@@ -89,7 +89,7 @@ so an existing upstream `hy4flash` installation stays completely untouched:
 ```sh
 GUFO_EXTENSIONS_DIR=~/.local/share/gufo/extensions-hy4-tp2 \
   gufo extension install --yes \
-    https://github.com/accemlcc/hy4-tp2-gufo-extension@v0.1.0
+    https://github.com/accemlcc/hy4-tp2-gufo-extension@v0.1.1
 ```
 
 This builds a loadable module pinned to Gufo 0.45.0 (extension API `0.3.138`)
