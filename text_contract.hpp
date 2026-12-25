@@ -9,8 +9,8 @@
 
 namespace gufo::models::hy4_flash {
 
-/// Identity of the registered Hy4 tool dialect.
-inline constexpr std::string_view kToolDialectId = "hy4flash";
+/// Identity of the registered Hy4 TP=2 tool dialect.
+inline constexpr std::string_view kToolDialectId = "hy4flash-tp2";
 
 /// The native call grammar the dialect constrains generation with.
 [[nodiscard]] const sampling::JsonConstraint::ToolSyntax& ToolGrammarSyntax();

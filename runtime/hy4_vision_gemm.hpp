@@ -25,9 +25,10 @@ namespace gufo::models::hy4_flash {
 /// Not thread-safe: the encoder serializes its calls.
 class VisionGemm {
 public:
-  /// Null with `error` set when hipBLAS cannot start; hipBLASLt is optional.
-  [[nodiscard]] static std::unique_ptr<VisionGemm> Create(hipStream_t stream,
-                                                          std::string* error);
+  /// Null with `error` set when hipBLAS cannot start; hipBLASLt is optional
+  /// unless `deterministic` is true (TP=2 requires identical GEMM backends).
+  [[nodiscard]] static std::unique_ptr<VisionGemm> Create(
+      hipStream_t stream, std::string* error, bool deterministic = false);
   ~VisionGemm();
   VisionGemm(const VisionGemm&) = delete;
   VisionGemm& operator=(const VisionGemm&) = delete;
@@ -37,7 +38,8 @@ public:
   /// only for device errors; without a usable algorithm calls use hipBLAS.
   [[nodiscard]] bool Tune(const std::uint16_t* w, std::uint32_t out,
                           std::uint32_t in, const float* bias, bool with_c,
-                          std::uint32_t rows, std::string* error);
+                          std::uint32_t rows, std::string* error,
+                          bool deterministic = false);
   [[nodiscard]] bool Run(const std::uint16_t* w, const std::uint16_t* x,
                          float* y, const float* bias, const float* c,
                          std::uint32_t rows, std::uint32_t out,
@@ -45,6 +47,9 @@ public:
 
   /// Shapes that run on hipBLASLt, of those tuned.
   [[nodiscard]] std::size_t TunedShapes() const;
+  /// SHA-256 fingerprint of hipBLASLt version and every selected plan/algorithm
+  /// descriptor so TP=2 handshakes reject mismatched GEMM kernel selections.
+  [[nodiscard]] std::string AlgoIdentity() const;
 
 private:
   struct Plan;

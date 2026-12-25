@@ -16,6 +16,7 @@
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/json.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -301,6 +302,7 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
   SafeTensors st;
   if (!st.Open(path, error)) return nullptr;
   std::unique_ptr<Drafter> d(new Drafter(target));
+  d->path_ = path;
   d->mask_token_ = kMaskToken;
   const bool is_b6 = !st.Has("model.dfly_layers.0.input_layernorm.weight") &&
                      st.Has("model.layers.0.input_layernorm.weight");
@@ -729,7 +731,18 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
     d->table_capacity_ =
         std::min<std::uint32_t>(kTableRows, c.n_vocab - kHeadPrefix);
     d->tables_.reserve(kMaxSessions);
-    if (!d->AddTable() ||
+    const std::size_t init_tables = target.IsTp() ? kMaxSessions : 1;
+    bool tables_ok = true;
+    for (std::size_t ti = 0; ti < init_tables; ++ti) {
+      if (!d->AddTable()) {
+        tables_ok = false;
+        break;
+      }
+    }
+    if (!tables_ok ||
+        (target.IsTp() &&
+         !DeviceAlloc(&b.prefix, std::size_t{kMaxSessions} * d->head_rows_,
+                      own)) ||
         !DeviceAlloc(&b.table_new,
                      std::size_t{kMaxSessions} * d->table_capacity_, own) ||
         hipHostMalloc(reinterpret_cast<void**>(&d->io_->table_new),
@@ -738,6 +751,9 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
       Fail(error, "hy4 dfly: head table allocation failed");
       return nullptr;
     }
+    if (target.IsTp())
+      d->resident_bytes_ +=
+          std::size_t{kMaxSessions} * d->head_rows_ * sizeof(float);
   }
   std::vector<std::int32_t> iota(b.max_sel);
   std::iota(iota.begin(), iota.end(), 0);
@@ -746,6 +762,12 @@ std::unique_ptr<Drafter> Drafter::Load(const std::string& path, Model& target, s
     return nullptr;
   }
   return d;
+}
+
+const std::string& Drafter::Identity() const {
+  std::call_once(identity_once_,
+                 [&] { identity_ = crypto::Sha256FileHex(path_); });
+  return identity_;
 }
 
 bool Drafter::AddTable() {
@@ -766,20 +788,21 @@ bool Drafter::AddTable() {
 }
 
 Drafter::Table* Drafter::TableFor(const Session& session) {
+  const std::uint64_t sid = session.SessionId();
   for (Table& t : tables_) {
-    if (t.session == &session)
+    if (t.session_id == sid)
       return &t;
   }
   // A session's first draft: a new table while there is room for one, else
   // the one used longest ago, never one this batch uses. Load reserves
   // kMaxSessions tables, so pointers into tables_ stay valid.
-  if (tables_.size() < kMaxSessions && tables_.back().session != nullptr)
+  if (tables_.size() < kMaxSessions && tables_.back().session_id != 0)
     (void)AddTable();
   Table* pick = nullptr;
   for (Table& t : tables_) {
-    if (t.used == batches_ && t.session != nullptr)
+    if (t.used == batches_ && t.session_id != 0)
       continue;
-    if (t.session == nullptr) {
+    if (t.session_id == 0) {
       pick = &t;
       break;
     }
@@ -792,18 +815,20 @@ Drafter::Table* Drafter::TableFor(const Session& session) {
     pick->in[t] = 0;
   pick->ids.clear();
   pick->synced = 0;
-  pick->session = &session;
+  pick->session_id = sid;
+  pick->reset_gen = session.ResetGen();
   return pick;
 }
 
 bool Drafter::SyncTable(Table& table, const Session& session,
                         std::uint32_t slot, std::string* error) {
   const std::vector<std::int32_t>& history = session.History();
-  if (history.size() < table.synced) {
+  if (table.reset_gen != session.ResetGen() || history.size() < table.synced) {
     for (const std::int32_t t : table.ids)
       table.in[t] = 0;
     table.ids.clear();
     table.synced = 0;
+    table.reset_gen = session.ResetGen();
   }
   std::int32_t* host_new = io_->table_new + std::size_t{slot} * table_capacity_;
   std::int32_t* dev_new = buf_->table_new + std::size_t{slot} * table_capacity_;
@@ -890,6 +915,17 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   ++batches_;
   Table* tables[kMaxSessions] = {};
   if (table_capacity_ != 0) {
+    // Mark every batch member already in tables_ before calling TableFor so an
+    // earlier member cannot evict a later member of the same batch.
+    for (std::uint32_t s = 0; s < ns; ++s) {
+      const std::uint64_t sid = sessions[s]->SessionId();
+      for (Table& t : tables_) {
+        if (t.session_id == sid) {
+          t.used = batches_;
+          break;
+        }
+      }
+    }
     for (std::uint32_t s = 0; s < ns; ++s) {
       // Without a table to spare, the session scores the head's prefix only.
       tables[s] = TableFor(*sessions[s]);
@@ -1114,10 +1150,14 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
   for (std::uint32_t k = 1; k <= max_count; ++k) {
     if (total_budget > 0 && total_drafted >= total_budget)
       break;
-    // A forced token is the slot's draft whatever the heads say.
+    // A forced token is the slot's draft whatever the heads say, within budget.
     const auto take_forced = [&](std::uint32_t s) {
       if (forced.empty() || k > forced[s].size())
         return false;
+      if (total_budget > 0 && total_drafted >= total_budget) {
+        going[s] = false;
+        return true;
+      }
       prev[s] = forced[s][k - 1];
       drafts[s]->push_back(prev[s]);
       ++total_drafted;
@@ -1129,6 +1169,8 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
     for (std::uint32_t s = 0; s < ns; ++s) {
       if (!going[s] || k > counts[s])
         continue;
+      if (total_budget > 0 && total_drafted >= total_budget)
+        break;
       // Without AttentiveCorrection, a forced slot leaves no state for later
       // slots, so skip its correction and confidence head.
       if (!has_ac_ && take_forced(s)) {

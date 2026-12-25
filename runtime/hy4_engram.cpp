@@ -44,6 +44,11 @@ std::unique_ptr<EngramReader> EngramReader::Open(platform::PlatformFile file,
                                                  std::uint64_t rows,
                                                  std::uint32_t row_bytes,
                                                  std::string* error) {
+  if (row_bytes == 0 || row_bytes > kCacheBytes) {
+    if (error)
+      *error = "hy4: invalid Engram row_bytes";
+    return nullptr;
+  }
   std::unique_ptr<EngramReader> r(new EngramReader());
   r->base_offset_ = file_offset;
   r->rows_ = rows;

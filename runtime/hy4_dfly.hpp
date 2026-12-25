@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -50,6 +51,8 @@ public:
   [[nodiscard]] bool SamplesFromAnchor() const { return from_anchor_; }
   [[nodiscard]] bool HasConfidenceHead() const { return has_confidence_; }
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
+  /// SHA-256 (hex) of the drafter checkpoint file, computed once.
+  [[nodiscard]] const std::string& Identity() const;
 
   /// Drafts up to `count` (< kBlock) tokens after `anchor`, the token that
   /// follows the session's frontier, while the confidence head's estimate
@@ -122,7 +125,8 @@ private:
     std::vector<std::int32_t> ids;  // token of each table row
     std::vector<std::uint8_t> in;   // [n_vocab]
     std::size_t synced = 0;         // history tokens the table covers
-    const Session* session = nullptr;
+    std::uint64_t session_id = 0;
+    std::uint64_t reset_gen = 0;
     std::uint64_t used = 0;  // the last DraftBatch that used it
   };
   std::uint32_t head_rows_ = 0;
@@ -142,6 +146,9 @@ private:
   std::vector<void*> allocations_;
   struct HostIo;
   HostIo* io_ = nullptr;  // pinned
+  std::string path_;
+  mutable std::once_flag identity_once_;
+  mutable std::string identity_;
   std::uint64_t resident_bytes_ = 0;
 };
 

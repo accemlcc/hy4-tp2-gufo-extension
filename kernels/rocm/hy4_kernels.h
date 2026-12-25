@@ -23,6 +23,7 @@ enum {
   HY4_TYPE_Q4_K = 12,
   HY4_TYPE_Q5_K = 13,
   HY4_TYPE_Q6_K = 14,
+  HY4_TYPE_IQ4_NL = 20,
   HY4_TYPE_BF16 = 30,
   HY4_TYPE_F8_E4M3 = 43,
 };
@@ -311,7 +312,7 @@ int hy4_dfly_block_gated_attn(const float* q, const float* block_kv,
  * .. pos[t] (lo without a window), or the positions of sel[t, 0:n_sel] in that
  * range. out [n][heads][dv] is binary16 bits (the rounding the wv_b
  * projection applies to its input). dk must be 576, dv 512 and heads a
- * multiple of 32. */
+ * multiple of 16. */
 int hy4_mla_prefill(const uint16_t* q, const uint16_t* keys, uint32_t ring,
                     int32_t lo, const int32_t* pos, uint32_t window,
                     const int32_t* sel, uint32_t n_sel, const float* sinks,
@@ -370,6 +371,20 @@ int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w
 /* Same as hy4_engram_rows for Q5_0-quantized rows (d a multiple of 32,
  * row_bytes = (d / 32) * 22). */
 int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
+                         const float* norm_w, float* out, uint32_t n,
+                         uint32_t cols, uint32_t d, float eps,
+                         hipStream_t stream);
+
+/* Same as hy4_engram_rows for IQ4_NL-quantized rows (d a multiple of 32,
+ * row_bytes = (d / 32) * 18). */
+int hy4_engram_rows_iq4_nl(const uint8_t* rows, const float* valid,
+                           const float* norm_w, float* out, uint32_t n,
+                           uint32_t cols, uint32_t d, float eps,
+                           hipStream_t stream);
+
+/* Same as hy4_engram_rows for Q8_0-quantized rows (d a multiple of 32,
+ * row_bytes = (d / 32) * 34). */
+int hy4_engram_rows_q8_0(const uint8_t* rows, const float* valid,
                          const float* norm_w, float* out, uint32_t n,
                          uint32_t cols, uint32_t d, float eps,
                          hipStream_t stream);
@@ -619,6 +634,19 @@ int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
  * when a later kernel needs them. */
 int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
                    uint64_t b_bytes, hipStream_t stream);
+
+/* Stages `count` floats as packed BF16 (round-to-nearest-even) into `send`
+ * and publishes `value` in `ready` once every block's writes reach system
+ * scope (stopping early if `*arrived == ~0ULL`). */
+int hy4_tp_stage_bf16(const float* partial, uint16_t* send, uint64_t count,
+                      uint32_t* arrivals, uint64_t* ready,
+                      const uint64_t* arrived, uint64_t value,
+                      hipStream_t stream);
+
+/* Adds packed BF16 `peer` partial to `data` in place after rounding `data` to
+ * BF16 first, so both TP=2 ranks compute bf16(a) + bf16(b) bit-identically. */
+int hy4_tp_add_peer_bf16(const uint16_t* peer, float* data, uint64_t count,
+                         hipStream_t stream);
 
 #ifdef __cplusplus
 }

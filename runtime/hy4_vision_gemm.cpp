@@ -8,7 +8,10 @@
 #include <hipblaslt/hipblaslt.h>
 
 #include <cstdint>
+#include <cstring>
+#include <gufo/ext/sha256.hpp>
 #include <hipblaslt/hipblaslt-ext.hpp>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -65,7 +68,8 @@ struct VisionGemm::Plan {
 };
 
 std::unique_ptr<VisionGemm> VisionGemm::Create(hipStream_t stream,
-                                               std::string* error) {
+                                               std::string* error,
+                                               bool deterministic) {
   std::unique_ptr<VisionGemm> g(new VisionGemm());
   g->stream_ = stream;
   hipblasHandle_t blas = nullptr;
@@ -84,6 +88,10 @@ std::unique_ptr<VisionGemm> VisionGemm::Create(hipStream_t stream,
       (void)hipblasLtDestroy(lt);
     g->workspace_ = nullptr;
     (void)hipGetLastError();
+    if (deterministic) {
+      Fail(error, "hy4 vision: hipBLASLt init/workspace failed in TP mode");
+      return nullptr;
+    }
   }
   return g;
 }
@@ -105,9 +113,34 @@ std::size_t VisionGemm::TunedShapes() const {
   return count;
 }
 
+std::string VisionGemm::AlgoIdentity() const {
+  gufo::crypto::Sha256Hasher hasher;
+  const auto feed = [&](const void* ptr, std::size_t bytes) {
+    hasher.Update(std::span<const std::uint8_t>(
+        static_cast<const std::uint8_t*>(ptr), bytes));
+  };
+  int lt_ver = 0;
+  if (lt_)
+    (void)hipblasLtGetVersion(static_cast<hipblasLtHandle_t>(lt_), &lt_ver);
+  feed(&lt_ver, sizeof lt_ver);
+  for (const auto& [key, plan] : plans_) {
+    const auto [out, in, has_bias, with_c] = key;
+    const std::uint8_t flags =
+        static_cast<std::uint8_t>((has_bias ? 1u : 0u) | (with_c ? 2u : 0u) |
+                                  (plan->usable ? 4u : 0u));
+    feed(&out, sizeof out);
+    feed(&in, sizeof in);
+    feed(&flags, sizeof flags);
+    if (plan->usable)
+      feed(&plan->algo, sizeof plan->algo);
+  }
+  return hasher.FinishHex();
+}
+
 bool VisionGemm::Tune(const std::uint16_t* w, std::uint32_t out,
                       std::uint32_t in, const float* bias, bool with_c,
-                      std::uint32_t rows, std::string* error) {
+                      std::uint32_t rows, std::string* error,
+                      bool deterministic) {
   const Key key{out, in, bias != nullptr, with_c};
   if (!lt_ || plans_.contains(key))
     return true;
@@ -190,6 +223,17 @@ bool VisionGemm::Tune(const std::uint16_t* w, std::uint32_t out,
                              &results[i].algo, workspace_, kWorkspaceBytes,
                              stream_) == HIPBLAS_STATUS_SUCCESS;
     };
+    if (deterministic) {
+      // TP=2: select the first working heuristic deterministically without
+      // wall-clock timing so both ranks execute the exact same GEMM kernel.
+      if (launch() && hipStreamSynchronize(stream_) == hipSuccess) {
+        plan->algo = results[i].algo;
+        plan->usable = true;
+        break;
+      }
+      (void)hipGetLastError();
+      continue;
+    }
     // The first launch loads the kernel and is not timed.
     bool launched = launch() && hipEventRecord(begin, stream_) == hipSuccess;
     for (int run = 0; launched && run < kTimedRuns; ++run)

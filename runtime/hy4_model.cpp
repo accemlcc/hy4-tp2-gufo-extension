@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
 #include <gufo/ext/gguf_reader.hpp>
 #include <string>
@@ -26,6 +28,82 @@ namespace gufo::models::hy4_flash {
 namespace {
 
 constexpr std::string_view kEngramTable = "per_layer_token_embd.weight";
+
+// Byte width of one ggml row of `cols` elements for supported weight types.
+bool GgmlRowBytes(int type, std::uint64_t cols, std::uint64_t* bytes) {
+  switch (type) {
+    case HY4_TYPE_F32:
+      *bytes = cols * 4;
+      return true;
+    case HY4_TYPE_F16:
+    case HY4_TYPE_BF16:
+      *bytes = cols * 2;
+      return true;
+    case HY4_TYPE_Q5_0:
+      if (cols % 32 != 0)
+        return false;
+      *bytes = (cols / 32) * 22;
+      return true;
+    case HY4_TYPE_Q8_0:
+      if (cols % 32 != 0)
+        return false;
+      *bytes = (cols / 32) * 34;
+      return true;
+    case HY4_TYPE_Q4_K:
+      if (cols % 256 != 0)
+        return false;
+      *bytes = (cols / 256) * 144;
+      return true;
+    case HY4_TYPE_Q5_K:
+      if (cols % 256 != 0)
+        return false;
+      *bytes = (cols / 256) * 176;
+      return true;
+    case HY4_TYPE_Q6_K:
+      if (cols % 256 != 0)
+        return false;
+      *bytes = (cols / 256) * 210;
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Whether a backbone tensor is split 50/50 across ranks in TP=2.
+bool IsTpShardedTensor(std::string_view name) {
+  if (!name.starts_with("blk."))
+    return false;
+  const std::size_t dot = name.find('.', 4);
+  if (dot == std::string_view::npos)
+    return false;
+  const std::string_view suffix = name.substr(dot + 1);
+  return suffix == "attn_sinks.weight" || suffix == "attn_q_b.weight" ||
+         suffix == "attn_k_b.weight" || suffix == "attn_v_b.weight" ||
+         suffix == "attn_output.weight" || suffix == "attn_gate.weight" ||
+         suffix == "ffn_gate.weight" || suffix == "ffn_up.weight" ||
+         suffix == "ffn_down.weight" || suffix == "ffn_gate_exps.weight" ||
+         suffix == "ffn_up_exps.weight" || suffix == "ffn_down_exps.weight" ||
+         suffix == "ffn_gate_shexp.weight" ||
+         suffix == "ffn_up_shexp.weight" || suffix == "ffn_down_shexp.weight";
+}
+
+bool LocateInShards(const core::GgufReader& r, const void* ptr,
+                    std::size_t size, std::uint32_t* shard_out,
+                    std::uint64_t* offset_out) {
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  const auto& regions = r.GetMappedRegions();
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    const auto base = reinterpret_cast<std::uintptr_t>(regions[i].data);
+    if (regions[i].data != nullptr && addr >= base &&
+        static_cast<std::size_t>(addr - base) <= regions[i].size &&
+        size <= regions[i].size - static_cast<std::size_t>(addr - base)) {
+      *shard_out = static_cast<std::uint32_t>(i);
+      *offset_out = static_cast<std::uint64_t>(addr - base);
+      return true;
+    }
+  }
+  return false;
+}
 
 // Exact x % d for any uint64_t x and uint32_t d >= 2 using precomputed
 // inv = floor(2^64 / d).
@@ -44,6 +122,10 @@ inline std::uint64_t FastMod64(std::uint64_t x, std::uint32_t d,
 Model::~Model() {
   if (side_stream_)
     (void)hipStreamSynchronize(side_stream_);
+  if (stream_)
+    (void)hipStreamSynchronize(stream_);
+  // Release the communicator only after all queued GPU exchanges have drained.
+  tp_comm_.reset();
   if (blas_) (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
   scratch_.reset();
   for (void* p : allocations_) (void)hipFree(p);
@@ -61,14 +143,34 @@ std::string Model::Exl3Identity() const {
                                        : std::string{};
 }
 
-std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
-                                   std::string* error,
-                                   std::uint32_t max_context) {
+std::unique_ptr<Model> Model::Load(
+    const std::string& trunk_path, std::string* error,
+    std::uint32_t max_context,
+    std::shared_ptr<distributed::TpCommunicator> tp_comm) {
   std::error_code ec;
   if (std::filesystem::is_directory(trunk_path, ec)) {
+    if (tp_comm) {
+      if (error)
+        *error = "hy4: TP=2 currently supports GGUF models only (EXL3 TP=2 is not implemented)";
+      return nullptr;
+    }
     return LoadExl3(trunk_path, error, max_context);
   }
+  if (tp_comm && (tp_comm->world_size() != 2 || tp_comm->rank() > 1)) {
+    if (error)
+      *error = "hy4: TP requires world_size=2 with rank 0 or 1";
+    return nullptr;
+  }
   std::unique_ptr<Model> m(new Model());
+  if (tp_comm) {
+    m->tp_comm_ = std::move(tp_comm);
+    m->tp_rank_ = m->tp_comm_->rank();
+    m->tp_world_size_ = m->tp_comm_->world_size();
+    const char* fp32_env = std::getenv("HY4_TP_ALLREDUCE_FP32");
+    m->tp_allreduce_fp32_ = fp32_env && std::string_view(fp32_env) == "1";
+  }
+  const bool tp = m->IsTp();
+  const std::uint32_t rank = m->tp_rank_;
   m->max_chunk_ =
       max_context != 0 && max_context <= kWideContext ? kMaxChunk : 4096;
   m->shards_ = std::make_unique<Shards>();
@@ -81,16 +183,51 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
   const core::GgufReader& r = *m->shards_->trunk;
   if (!ReadConfig(r, &m->config_, error)) return nullptr;
   const Config& c = m->config_;
+  if (tp) {
+    if (c.n_embd == 0 || c.n_embd % 8 != 0) {
+      if (error)
+        *error = "hy4 tp: n_embd must be a positive multiple of 8";
+      return nullptr;
+    }
+    for (std::uint32_t i = 0; i < c.n_layer; ++i) {
+      if (c.n_head[i] == 0 || c.n_head[i] % 2 != 0 ||
+          (c.n_head[i] / 2) % 16 != 0 ||
+          ((c.n_head[i] / 2) * c.head_v) % 256 != 0) {
+        if (error)
+          *error = "hy4 tp: layer " + std::to_string(i) +
+                   " head count " + std::to_string(c.n_head[i]) +
+                   " is not evenly shardable across 2 ranks";
+        return nullptr;
+      }
+    }
+    if (c.n_dense_lead > 0 && (c.n_ff_dense == 0 || c.n_ff_dense % 512 != 0)) {
+      if (error)
+        *error = "hy4 tp: n_ff_dense must be a positive multiple of 512";
+      return nullptr;
+    }
+    if (c.n_layer > c.n_dense_lead &&
+        (c.n_ff_exp == 0 || c.n_ff_exp % 512 != 0)) {
+      if (error)
+        *error = "hy4 tp: n_ff_exp must be a positive multiple of 512";
+      return nullptr;
+    }
+  }
   const auto* unsized = r.FirstUnsizedTensor();
   if (unsized && unsized->name != kEngramTable) {
-    *error = r.UnsizedTensorError();
+    if (error) *error = r.UnsizedTensorError();
     return nullptr;
   }
 
   if (!c.engram_layers.empty()) {
+    if (c.engram_dim == 0 || c.engram_dim > 128) {
+      if (error)
+        *error = "hy4: unsupported engram_dim " + std::to_string(c.engram_dim) +
+                 " (must be 1..128)";
+      return nullptr;
+    }
     const auto* t = r.FindTensor(kEngramTable);
     if (!t || t->dimensions.size() != 2 || t->dimensions[0] != c.engram_dim || !t->data) {
-      *error = "missing per_layer_token_embd.weight (the Engram shard)";
+      if (error) *error = "missing per_layer_token_embd.weight (the Engram shard)";
       return nullptr;
     }
     const int etype = static_cast<int>(t->type);
@@ -99,9 +236,14 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       row_bytes = c.engram_dim;
     } else if (etype == HY4_TYPE_Q5_0 && c.engram_dim % 32 == 0) {
       row_bytes = (c.engram_dim / 32) * 22;
+    } else if (etype == HY4_TYPE_IQ4_NL && c.engram_dim % 32 == 0) {
+      row_bytes = (c.engram_dim / 32) * 18;
+    } else if (etype == HY4_TYPE_Q8_0 && c.engram_dim % 32 == 0) {
+      row_bytes = (c.engram_dim / 32) * 34;
     } else {
-      *error = "hy4: unsupported per_layer_token_embd.weight type " +
-               std::to_string(etype);
+      if (error)
+        *error = "hy4: unsupported per_layer_token_embd.weight type " +
+                 std::to_string(etype);
       return nullptr;
     }
     // Every hashed row must fall inside the table.
@@ -161,7 +303,8 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
       draft_bytes += t.size_bytes;
       continue;
     }
-    total += t.size_bytes;
+    total += (tp && IsTpShardedTensor(t.name)) ? (t.size_bytes / 2)
+                                               : t.size_bytes;
   }
   if (draft_bytes != 0) {
     std::fprintf(stderr,
@@ -172,7 +315,9 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
   gufo::hip::WeightAllocator alloc(total);
   auto upload = gufo::hip::WeightUpload::Create(r.GetMappedRegions(), error);
   if (!upload) return nullptr;
-  std::fprintf(stderr, "hy4: uploading %.2f GiB of weights (%s)\n", total / 1073741824.0,
+  std::fprintf(stderr, "hy4%s: uploading %.2f GiB of weights (%s)\n",
+               tp ? (rank == 0 ? " tp0" : " tp1") : "",
+               total / 1073741824.0,
                alloc.placement() == gufo::hip::Placement::kMalloc ? "device heap" : "managed");
 
   auto get = [&](const std::string& name, bool required, Tensor* out) -> bool {
@@ -194,6 +339,163 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
     out->dims = t->dimensions;
     return true;
   };
+  // Contiguous half along the outermost ggml dimension (heads or output rows).
+  auto get_outer_half = [&](const std::string& name, bool required,
+                            std::size_t split_dim, Tensor* out) -> bool {
+    if (!tp)
+      return get(name, required, out);
+    const auto* t = r.FindTensor(name);
+    if (!t) {
+      if (required && error) *error = "missing tensor " + name;
+      return !required;
+    }
+    if (t->dimensions.size() != split_dim + 1 ||
+        t->dimensions[split_dim] % 2 != 0 || t->size_bytes % 2 != 0) {
+      if (error) *error = "hy4 tp: cannot split outer dim of " + name;
+      return false;
+    }
+    const std::size_t half_bytes = t->size_bytes / 2;
+    void* dev = nullptr;
+    if (alloc.Allocate(&dev, half_bytes) != hipSuccess) {
+      if (error) *error = "out of memory for " + name;
+      return false;
+    }
+    m->allocations_.push_back(dev);
+    const auto* src =
+        static_cast<const std::uint8_t*>(t->data) + rank * half_bytes;
+    if (!upload->CopyMapped(src, half_bytes, dev, error))
+      return false;
+    m->resident_bytes_ += half_bytes;
+    out->data = dev;
+    out->type = static_cast<int>(t->type);
+    out->dims = t->dimensions;
+    out->dims[split_dim] /= 2;
+    return true;
+  };
+  // Row-half inside each expert of a 3-D [K, M, E] tensor (gate_exps/up_exps).
+  auto get_expert_row_half = [&](const std::string& name, bool required,
+                                 Tensor* out) -> bool {
+    if (!tp)
+      return get(name, required, out);
+    const auto* t = r.FindTensor(name);
+    if (!t) {
+      if (required && error) *error = "missing tensor " + name;
+      return !required;
+    }
+    if (t->dimensions.size() != 3 || t->dimensions[1] % 2 != 0 ||
+        t->dimensions[2] == 0) {
+      if (error) *error = "hy4 tp: cannot split expert rows of " + name;
+      return false;
+    }
+    const std::size_t experts = static_cast<std::size_t>(t->dimensions[2]);
+    if (t->size_bytes % experts != 0) {
+      if (error) *error = "hy4 tp: uneven expert bytes in " + name;
+      return false;
+    }
+    const std::size_t expert_bytes = t->size_bytes / experts;
+    if (expert_bytes % 2 != 0) {
+      if (error) *error = "hy4 tp: odd expert bytes in " + name;
+      return false;
+    }
+    const std::size_t half_expert = expert_bytes / 2;
+    const std::size_t dst_bytes = experts * half_expert;
+    std::uint32_t shard = 0;
+    std::uint64_t offset = 0;
+    if (!LocateInShards(r, t->data, t->size_bytes, &shard, &offset)) {
+      if (error) *error = "hy4 tp: tensor " + name + " outside mapped GGUF shards";
+      return false;
+    }
+    void* dev = nullptr;
+    if (alloc.Allocate(&dev, dst_bytes) != hipSuccess) {
+      if (error) *error = "out of memory for " + name;
+      return false;
+    }
+    m->allocations_.push_back(dev);
+    if (expert_bytes <= (std::size_t{16} << 20)) {
+      const gufo::hip::WeightUpload::ColumnRange range{rank * half_expert,
+                                                       half_expert};
+      if (!upload->CopyColumns(shard, offset, experts, expert_bytes,
+                               std::span(&range, 1), dev, error))
+        return false;
+    } else {
+      // Fallback when a single expert exceeds WeightUpload::CopyColumns's
+      // 16 MiB row staging limit.
+      auto* dst_u8 = static_cast<std::uint8_t*>(dev);
+      const auto* src_u8 = static_cast<const std::uint8_t*>(t->data);
+      for (std::size_t e = 0; e < experts; ++e) {
+        if (!upload->CopyMapped(src_u8 + e * expert_bytes + rank * half_expert,
+                                half_expert, dst_u8 + e * half_expert, error))
+          return false;
+      }
+    }
+    m->resident_bytes_ += dst_bytes;
+    out->data = dev;
+    out->type = static_cast<int>(t->type);
+    out->dims = t->dimensions;
+    out->dims[1] /= 2;
+    return true;
+  };
+  // Column-half (row-parallel input dim dims[0]) of a 2-D [K, M] or 3-D [K, M, E]
+  // tensor (wo, ffn_down, down_shexp, down_exps).
+  auto get_col_half = [&](const std::string& name, bool required,
+                          Tensor* out) -> bool {
+    if (!tp)
+      return get(name, required, out);
+    const auto* t = r.FindTensor(name);
+    if (!t) {
+      if (required && error) *error = "missing tensor " + name;
+      return !required;
+    }
+    if (t->dimensions.size() < 2 || t->dimensions.size() > 3 ||
+        t->dimensions[0] % 2 != 0) {
+      if (error) *error = "hy4 tp: cannot split columns of " + name;
+      return false;
+    }
+    const int type = static_cast<int>(t->type);
+    const std::uint64_t full_k = t->dimensions[0];
+    const std::uint64_t half_k = full_k / 2;
+    std::uint64_t full_row_bytes = 0;
+    std::uint64_t half_row_bytes = 0;
+    if (!GgmlRowBytes(type, full_k, &full_row_bytes) ||
+        !GgmlRowBytes(type, half_k, &half_row_bytes) ||
+        full_row_bytes != 2 * half_row_bytes) {
+      if (error) *error = "hy4 tp: unaligned quantized column split for " + name;
+      return false;
+    }
+    const std::uint64_t total_rows =
+        t->dimensions[1] * (t->dimensions.size() == 3 ? t->dimensions[2] : 1);
+    if (total_rows == 0 || total_rows * full_row_bytes != t->size_bytes) {
+      if (error) *error = "hy4 tp: byte size mismatch for column split of " + name;
+      return false;
+    }
+    std::uint32_t shard = 0;
+    std::uint64_t offset = 0;
+    if (!LocateInShards(r, t->data, t->size_bytes, &shard, &offset)) {
+      if (error) *error = "hy4 tp: tensor " + name + " outside mapped GGUF shards";
+      return false;
+    }
+    const std::size_t dst_bytes =
+        static_cast<std::size_t>(total_rows * half_row_bytes);
+    void* dev = nullptr;
+    if (alloc.Allocate(&dev, dst_bytes) != hipSuccess) {
+      if (error) *error = "out of memory for " + name;
+      return false;
+    }
+    m->allocations_.push_back(dev);
+    const gufo::hip::WeightUpload::ColumnRange range{
+        static_cast<std::size_t>(rank * half_row_bytes),
+        static_cast<std::size_t>(half_row_bytes)};
+    if (!upload->CopyColumns(shard, offset, static_cast<std::size_t>(total_rows),
+                             static_cast<std::size_t>(full_row_bytes),
+                             std::span(&range, 1), dev, error))
+      return false;
+    m->resident_bytes_ += dst_bytes;
+    out->data = dev;
+    out->type = type;
+    out->dims = t->dimensions;
+    out->dims[0] = half_k;
+    return true;
+  };
   auto blk = [](std::uint32_t i, const char* name) { return "blk." + std::to_string(i) + "." + name; };
 
   Weights& w = m->weights_;
@@ -206,14 +508,16 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
   for (std::uint32_t i = 0; ok && i < c.n_layer; ++i) {
     Layer& l = w.layers[i];
     ok = get(blk(i, "attn_norm.weight"), true, &l.attn_norm) &&
-         get(blk(i, "attn_sinks.weight"), true, &l.attn_sinks) &&
+         get_outer_half(blk(i, "attn_sinks.weight"), true, 0, &l.attn_sinks) &&
          get(blk(i, "attn_q_a.weight"), true, &l.wq_a) &&
          get(blk(i, "attn_q_a_norm.weight"), true, &l.q_a_norm) &&
-         get(blk(i, "attn_q_b.weight"), true, &l.wq_b) &&
+         get_outer_half(blk(i, "attn_q_b.weight"), true, 1, &l.wq_b) &&
          get(blk(i, "attn_kv_a_mqa.weight"), true, &l.wkv_a) &&
          get(blk(i, "attn_kv_a_norm.weight"), true, &l.kv_a_norm) &&
-         get(blk(i, "attn_k_b.weight"), true, &l.wk_b) && get(blk(i, "attn_v_b.weight"), true, &l.wv_b) &&
-         get(blk(i, "attn_output.weight"), true, &l.wo) && get(blk(i, "attn_gate.weight"), true, &l.attn_gate) &&
+         get_outer_half(blk(i, "attn_k_b.weight"), true, 2, &l.wk_b) &&
+         get_outer_half(blk(i, "attn_v_b.weight"), true, 2, &l.wv_b) &&
+         get_col_half(blk(i, "attn_output.weight"), true, &l.wo) &&
+         get_outer_half(blk(i, "attn_gate.weight"), true, 1, &l.attn_gate) &&
          get(blk(i, "post_attention_norm.weight"), true, &l.attn_post_norm) &&
          get(blk(i, "hc_attn_fn.weight"), true, &l.hc_attn_fn) &&
          get(blk(i, "hc_attn_base.weight"), true, &l.hc_attn_base) &&
@@ -225,19 +529,20 @@ std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
          get(blk(i, "post_ffw_norm.weight"), true, &l.ffn_post_norm);
     if (!ok) break;
     if (i < c.n_dense_lead) {
-      ok = get(blk(i, "ffn_gate.weight"), true, &l.ffn_gate) && get(blk(i, "ffn_up.weight"), true, &l.ffn_up) &&
-           get(blk(i, "ffn_down.weight"), true, &l.ffn_down);
+      ok = get_outer_half(blk(i, "ffn_gate.weight"), true, 1, &l.ffn_gate) &&
+           get_outer_half(blk(i, "ffn_up.weight"), true, 1, &l.ffn_up) &&
+           get_col_half(blk(i, "ffn_down.weight"), true, &l.ffn_down);
     } else {
       ok = get(blk(i, "ffn_gate_inp.weight"), true, &l.gate_inp) &&
            get(blk(i, "exp_probs_b.bias"), false, &l.exp_bias) &&
            get(blk(i, "ffn_routed_down.weight"), true, &l.routed_down) &&
            get(blk(i, "ffn_routed_up.weight"), true, &l.routed_up) &&
-           get(blk(i, "ffn_gate_exps.weight"), true, &l.gate_exps) &&
-           get(blk(i, "ffn_up_exps.weight"), true, &l.up_exps) &&
-           get(blk(i, "ffn_down_exps.weight"), true, &l.down_exps) &&
-           get(blk(i, "ffn_gate_shexp.weight"), true, &l.gate_shexp) &&
-           get(blk(i, "ffn_up_shexp.weight"), true, &l.up_shexp) &&
-           get(blk(i, "ffn_down_shexp.weight"), true, &l.down_shexp);
+           get_expert_row_half(blk(i, "ffn_gate_exps.weight"), true, &l.gate_exps) &&
+           get_expert_row_half(blk(i, "ffn_up_exps.weight"), true, &l.up_exps) &&
+           get_col_half(blk(i, "ffn_down_exps.weight"), true, &l.down_exps) &&
+           get_outer_half(blk(i, "ffn_gate_shexp.weight"), true, 1, &l.gate_shexp) &&
+           get_outer_half(blk(i, "ffn_up_shexp.weight"), true, 1, &l.up_shexp) &&
+           get_col_half(blk(i, "ffn_down_shexp.weight"), true, &l.down_shexp);
     }
     if (ok && c.has_indexer[i]) {
       ok = get(blk(i, "indexer.attn_k.weight"), true, &l.idx_k) &&

@@ -1,17 +1,17 @@
 {
   "schema": 1,
-  "name": "hy4flash",
-  "version": "0.6.0",
-  "api_version": ">= 0.3.93",
-  "entry": "hy4flash_register",
-  "registration_target": "gufo_hy4flash",
+  "name": "hy4flash_tp2",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.138, < 0.3.139",
+  "entry": "hy4flash_tp2_register",
+  "registration_target": "gufo_hy4flash_tp2",
   "depends": [],
   "platforms": [
     "linux"
   ],
   "providers": [
     {
-      "id": "hy4flash",
+      "id": "hy4flash-tp2",
       "capability": "text_generation",
       "keys": [
         "gguf:hy_v4_flash",
@@ -19,14 +19,14 @@
         "safetensors:HYV4FlashForConditionalGeneration"
       ],
       "model_ids": [
-        "Hy4 Flash",
-        "Hy4.1 Flash"
+        "Hy4 Flash TP2",
+        "Hy4.1 Flash TP2"
       ],
       "speculative": [
         "dfly"
       ],
-      "target": "gufo_hy4flash_text",
-      "entry": "hy4flash_provider_register",
+      "target": "gufo_hy4flash_tp2_text",
+      "entry": "hy4flash_tp2_provider_register",
       "serving": {
         "draft_options": {
           "dfly": "--dfly-model"
@@ -42,7 +42,7 @@
         "serve"
       ],
       "providers": [
-        "hy4flash"
+        "hy4flash-tp2"
       ],
       "help": "DFly2 or DFly2.1 drafter: its safetensors file or checkpoint directory"
     },
@@ -53,98 +53,104 @@
         "serve"
       ],
       "providers": [
-        "hy4flash"
+        "hy4flash-tp2"
       ],
       "help": "Most tokens DFly2 drafts per step, 1 to 7 (default 7)"
     }
   ],
   "targets": {
-    "gufo_hy4flash": {
+    "gufo_hy4flash_tp2": {
       "requires": []
     },
-    "gufo_hy4flash_hip": {
+    "gufo_hy4flash_tp2_hip": {
       "requires": [
         "hip"
       ]
     },
-    "gufo_hy4flash_text": {
+    "gufo_hy4flash_tp2_text": {
       "requires": [
         "hip"
       ]
     },
-    "hy4flash_eval_probe": {
+    "hy4flash_tp2_eval_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_tokenize_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_vision_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_chat_template_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_tokenize_probe": {
+    "hy4flash_tp2_tokenizer_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_vision_probe": {
+    "hy4flash_tp2_config_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_chat_template_test": {
+    "hy4flash_tp2_queued_draw_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_tokenizer_test": {
+    "hy4flash_tp2_vision_prompt_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_vision_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "hy4flash_tp2_exl3_format_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_config_test": {
+    "hy4flash_tp2_exl3_pack_test": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
-    "hy4flash_queued_draw_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_vision_prompt_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_kernels_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_vision_kernels_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_exl3_format_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_exl3_pack_test": {
-      "requires": [
-        "testing"
-      ],
-      "role": "test"
-    },
-    "hy4flash_exl3_ops_test": {
+    "hy4flash_tp2_exl3_ops_test": {
       "requires": [
         "testing",
         "hip"

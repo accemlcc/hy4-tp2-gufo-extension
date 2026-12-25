@@ -116,7 +116,8 @@ VisionEncoder::~VisionEncoder() {
 std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
                                                    std::uint32_t out_width,
                                                    hipStream_t stream,
-                                                   std::string* error) {
+                                                   std::string* error,
+                                                   bool deterministic) {
   auto reader = core::GgufReader::OpenFile(path, error);
   if (!reader)
     return nullptr;
@@ -146,7 +147,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
   e->path_ = path;
   e->out_width_ = out_width;
   e->stream_ = stream;
-  e->gemm_ = VisionGemm::Create(stream, error);
+  e->gemm_ = VisionGemm::Create(stream, error, deterministic);
   if (!e->gemm_)
     return nullptr;
 
@@ -262,15 +263,19 @@ std::unique_ptr<VisionEncoder> VisionEncoder::Load(const std::string& path,
   const Layer& l = e->layers_[0];
   VisionGemm& g = *e->gemm_;
   if (!g.Tune(e->patch_w_, kHidden, kPatchValues, e->patch_b_, true, kTuneRows,
-              error) ||
-      !g.Tune(l.q_w, kHidden, kHidden, l.q_b, false, kTuneRows, error) ||
-      !g.Tune(l.o_w, kHidden, kHidden, l.o_b, true, kTuneRows, error) ||
-      !g.Tune(l.up_w, kFfn, kHidden, l.up_b, false, kTuneRows, error) ||
-      !g.Tune(l.down_w, kHidden, kFfn, l.down_b, true, kTuneRows, error) ||
+              error, deterministic) ||
+      !g.Tune(l.q_w, kHidden, kHidden, l.q_b, false, kTuneRows, error,
+              deterministic) ||
+      !g.Tune(l.o_w, kHidden, kHidden, l.o_b, true, kTuneRows, error,
+              deterministic) ||
+      !g.Tune(l.up_w, kFfn, kHidden, l.up_b, false, kTuneRows, error,
+              deterministic) ||
+      !g.Tune(l.down_w, kHidden, kFfn, l.down_b, true, kTuneRows, error,
+              deterministic) ||
       !g.Tune(e->merge_w_, 4 * kHidden, 4 * kHidden, e->merge_b_, false,
-              kTuneRows / 4, error) ||
+              kTuneRows / 4, error, deterministic) ||
       !g.Tune(e->proj_w_, out_width, 4 * kHidden, e->proj_b_, false,
-              kTuneRows / 4, error)) {
+              kTuneRows / 4, error, deterministic)) {
     return nullptr;
   }
   return e;

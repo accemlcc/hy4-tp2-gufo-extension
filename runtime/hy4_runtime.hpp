@@ -22,6 +22,10 @@
 #include "exl3/rocm/exl3.hpp"
 #include "runtime/hy4_config.hpp"
 
+namespace gufo::distributed {
+class TpCommunicator;
+}  // namespace gufo::distributed
+
 namespace gufo::models::hy4_flash {
 
 class EngramReader;
@@ -114,9 +118,11 @@ public:
   /// `trunk_path` is the first GGUF shard; the reader maps the others (the
   /// Engram table) beside it.
   /// `max_context` (0: unknown) sets the pass width, MaxChunk().
+  /// When `tp_comm` is non-null, loads this rank's TP=2 shard (GGUF only).
   [[nodiscard]] static std::unique_ptr<Model> Load(
       const std::string& trunk_path, std::string* error,
-      std::uint32_t max_context = 0);
+      std::uint32_t max_context = 0,
+      std::shared_ptr<distributed::TpCommunicator> tp_comm = nullptr);
   /// Most tokens one evaluation pass takes: kMaxChunk for contexts up to
   /// kWideContext, else 4,096. Results do not depend on it (E18, E36).
   [[nodiscard]] std::uint32_t MaxChunk() const { return max_chunk_; }
@@ -132,6 +138,35 @@ public:
   /// Returns the wide rows' memory unless a wide pass is under way (paused
   /// between layer groups). Decode passes call it.
   void ReleaseWidePasses() const;
+  /// Ensures wide prompt rows are mapped when `rows > kResidentRows` (used by
+  /// TP rank 1 when following rank 0's prefill plan).
+  [[nodiscard]] bool EnsureWidePasses(std::uint32_t rows,
+                                      std::string* error) const;
+
+  [[nodiscard]] bool IsTp() const noexcept { return tp_world_size_ > 1; }
+  [[nodiscard]] std::uint32_t TpRank() const noexcept { return tp_rank_; }
+  [[nodiscard]] std::uint32_t TpWorldSize() const noexcept {
+    return tp_world_size_;
+  }
+  [[nodiscard]] bool TpAllReduceFp32() const noexcept {
+    return tp_allreduce_fp32_;
+  }
+  [[nodiscard]] bool HasHeadScreen() const noexcept {
+    return head_.sketch != nullptr;
+  }
+  [[nodiscard]] const std::shared_ptr<distributed::TpCommunicator>&
+  tp_communicator() const noexcept {
+    return tp_comm_;
+  }
+  [[nodiscard]] std::uint32_t LocalHeads(std::uint32_t layer) const {
+    return config_.n_head[layer] / tp_world_size_;
+  }
+  [[nodiscard]] std::uint32_t LocalFfDense() const noexcept {
+    return config_.n_ff_dense / tp_world_size_;
+  }
+  [[nodiscard]] std::uint32_t LocalFfExp() const noexcept {
+    return config_.n_ff_exp / tp_world_size_;
+  }
 
   [[nodiscard]] const Config& config() const { return config_; }
   [[nodiscard]] const Weights& weights() const { return weights_; }
@@ -173,7 +208,7 @@ public:
                            std::span<const std::int32_t> next_tokens,
                            std::uint32_t pos0, std::uint32_t module,
                            std::uint64_t* rows) const;
-  /// Reads the FP8 Engram table's rows (EngramRows).
+  /// Reads the Engram table's rows (FP8, Q5_0, IQ4_NL, Q8_0 or EXL3).
   [[nodiscard]] EngramReader& Engram() const { return *engram_reader_; }
   /// The image row token: Engram treats it as padding, and a session takes
   /// its rows' embeddings from ImageInputs.
@@ -212,7 +247,7 @@ private:
   void* gemv_scratch_ = nullptr;                 // hy4_gemv's, for stream_
   exl3::rocm::Exl3Scratch exl3_scratch_{};       // shared EXL3 scratch
   std::unique_ptr<EngramReader>
-      engram_reader_;  // FP8, Q5_0 or EXL3 rows, direct reads
+      engram_reader_;  // FP8, Q5_0, IQ4_NL, Q8_0 or EXL3 rows, direct reads
   int engram_type_ = 0;
   std::uint32_t engram_row_bytes_ = 0;
   // EXL3 Engram trellis metadata (when engram_exl3_k_ > 0).
@@ -256,6 +291,13 @@ private:
   void* sample_out_host_ = nullptr;  // pinned hy4_sample_result
   // A prompt pass is paused between layer groups and holds scratch_.
   bool prompt_paused_ = false;
+  // TP=2 communicator and shard metadata (null / world_size=1 in TP=1).
+  std::shared_ptr<distributed::TpCommunicator> tp_comm_;
+  std::uint32_t tp_rank_ = 0;
+  std::uint32_t tp_world_size_ = 1;
+  bool tp_allreduce_fp32_ = false;
+  [[nodiscard]] bool TpAllReduce(float* data, std::uint64_t count,
+                                 hipStream_t stream, std::string* error) const;
 };
 
 /// One sequence's state: KV rows, indexer pools and token history.
@@ -273,7 +315,8 @@ public:
   /// would.
   [[nodiscard]] bool Evaluate(std::span<const std::int32_t> tokens,
                               std::vector<float>* logits, bool all_logits,
-                              std::string* error, bool prompt = false);
+                              std::string* error, bool prompt = false,
+                              std::uint32_t fixed_chunk = 0);
 
   /// Evaluates `tokens` and keeps the last one's logits (LastLogits).
   [[nodiscard]] bool Step(std::span<const std::int32_t> tokens,
@@ -308,6 +351,12 @@ public:
   [[nodiscard]] bool Prompt(std::span<const std::int32_t> tokens,
                             std::string* error) {
     return Evaluate(tokens, &last_logits_, false, error, true);
+  }
+  /// Prompt with a caller-fixed chunk width (TP=2 lockstep prefill).
+  [[nodiscard]] bool PromptWithChunk(std::span<const std::int32_t> tokens,
+                                     std::uint32_t chunk_rows,
+                                     std::string* error) {
+    return Evaluate(tokens, &last_logits_, false, error, true, chunk_rows);
   }
   /// Prompt for one pass (at most Model::MaxChunk() tokens) that also keeps,
   /// in row_logits[i], the logits after token rows[i] (ascending, before the
@@ -407,6 +456,8 @@ public:
   [[nodiscard]] std::uint32_t Position() const {
     return static_cast<std::uint32_t>(history_.size());
   }
+  [[nodiscard]] std::uint64_t SessionId() const noexcept { return session_id_; }
+  [[nodiscard]] std::uint64_t ResetGen() const noexcept { return reset_gen_; }
   [[nodiscard]] std::uint32_t MaxContext() const { return max_context_; }
   /// Host seconds spent gathering Engram rows since creation.
   /// Time evaluations waited for Engram rows (gathered beside the layers).
@@ -423,7 +474,7 @@ public:
 
 private:
   friend class Model;
-  Session(Model* model, std::uint32_t max_context) : model_(model), max_context_(max_context) {}
+  Session(Model* model, std::uint32_t max_context);
   // One session's tokens in a pass, and where its logits go (as
   // Evaluate's).
   struct PassPart {
@@ -464,6 +515,8 @@ private:
 
   Model* model_;
   std::uint32_t max_context_;
+  std::uint64_t session_id_ = 0;
+  std::uint64_t reset_gen_ = 1;
   std::vector<std::int32_t> history_;
   // Per evaluated position: its temporal, height and width rope positions.
   std::vector<std::array<std::int32_t, 3>> rope_;

@@ -4,11 +4,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/experimental/text_tp.hpp>
+#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
@@ -74,7 +78,9 @@ bool IsSha256Hex(std::string_view value) noexcept {
          });
 }
 
-std::vector<std::uint8_t> CompatibilityIdentity(std::string_view artifact_fingerprint, std::uint32_t max_context) {
+std::vector<std::uint8_t> CompatibilityIdentity(std::string_view artifact_fingerprint,
+                                                std::uint32_t max_context,
+                                                std::string_view numerics = "hy4-v1") {
   if (!IsSha256Hex(artifact_fingerprint)) throw std::invalid_argument("Hy4 disk cache requires an artifact fingerprint");
   std::ostringstream identity;
   identity << "schema=gufo-text-continuation-v2\n"
@@ -84,7 +90,7 @@ std::vector<std::uint8_t> CompatibilityIdentity(std::string_view artifact_finger
            << "chat_template=hy4-flash-opensource-v1\n"
            << "state_abi=" << kStateAbi << '\n'
            << "payload_layout=hy4-rocm-v1-f32-latent\n"
-           << "numerics=hy4-v1\n"
+           << "numerics=" << numerics << '\n'
            << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
            << "prefill_policy=exact\n";
@@ -267,6 +273,13 @@ public:
     --dfly_cooldown_;
     return true;
   }
+  [[nodiscard]] bool IsDflyCoolingDown(bool adaptive_enabled) const noexcept {
+    return adaptive_enabled && dfly_cooldown_ > 0;
+  }
+  void TickDflyCooldown(bool adaptive_enabled) noexcept {
+    if (adaptive_enabled && dfly_cooldown_ > 0)
+      --dfly_cooldown_;
+  }
   void ObserveDfly(std::uint32_t accepted, bool adaptive_enabled) noexcept {
     if (!adaptive_enabled)
       return;
@@ -344,14 +357,40 @@ std::vector<std::int32_t> EngineTokens(std::span<const TextRunnerToken> tokens) 
   return converted;
 }
 
-class Hy4TextRunner final : public HipTextModelRunner {
+// Wire format for ImageContext transfer between TP=2 ranks.
+constexpr std::uint32_t kTpImageWireMagic = 0x49345948u;  // "HY4I"
+constexpr std::uint32_t kTpImageWireVersion = 1u;
+constexpr std::uint64_t kTpImageMaxPixels = 4194304u;
+
+void AppendU32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  out.push_back(static_cast<std::uint8_t>(v));
+  out.push_back(static_cast<std::uint8_t>(v >> 8));
+  out.push_back(static_cast<std::uint8_t>(v >> 16));
+  out.push_back(static_cast<std::uint8_t>(v >> 24));
+}
+
+std::uint32_t ReadU32(std::span<const std::uint8_t> bytes, std::size_t& off) {
+  if (bytes.size() - off < 4)
+    throw std::invalid_argument("truncated Hy4 TP image context");
+  const std::uint32_t v =
+      static_cast<std::uint32_t>(bytes[off]) |
+      (static_cast<std::uint32_t>(bytes[off + 1]) << 8) |
+      (static_cast<std::uint32_t>(bytes[off + 2]) << 16) |
+      (static_cast<std::uint32_t>(bytes[off + 3]) << 24);
+  off += 4;
+  return v;
+}
+
+class Hy4TextRunner final : public HipTextModelRunner,
+                            public ext::experimental::TpTextRunner {
 public:
   Hy4TextRunner(std::shared_ptr<Model> model,
                 std::unique_ptr<Tokenizer> tokenizer, std::string model_name,
                 std::uint32_t max_context, std::string artifact_fingerprint,
                 std::size_t sessions, std::shared_ptr<Drafter> drafter,
                 std::uint32_t draft_tokens,
-                std::shared_ptr<VisionEncoder> vision)
+                std::shared_ptr<VisionEncoder> vision,
+                std::string tp_artifact_id = {})
       : model_(std::move(model)),
         drafter_(std::move(drafter)),
         vision_(std::move(vision)),
@@ -360,8 +399,240 @@ public:
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions) {
-    component_identity_ = artifact_fingerprint.empty() ? ProcessIdentity(model_.get(), max_context_)
-                                                       : CompatibilityIdentity(artifact_fingerprint, max_context_);
+    const std::string_view numerics =
+        !model_->IsTp() ? std::string_view("hy4-v1")
+                        : (model_->TpAllReduceFp32()
+                               ? std::string_view("hy4-v1-tp-fp32")
+                               : std::string_view("hy4-v1-tp-bf16"));
+    component_identity_ =
+        artifact_fingerprint.empty()
+            ? ProcessIdentity(model_.get(), max_context_)
+            : CompatibilityIdentity(artifact_fingerprint, max_context_,
+                                    numerics);
+    if (model_->IsTp() && !tp_artifact_id.empty()) {
+      std::ostringstream id;
+      id << "hy4flash-tp2-v1"
+         << " artifact=" << tp_artifact_id
+         << " ctx=" << max_context_
+         << " ar=" << (model_->TpAllReduceFp32() ? "fp32" : "bf16")
+         << " head_screen=" << (model_->HasHeadScreen() ? "1" : "0");
+      if (drafter_) {
+        id << " dfly=" << drafter_->Identity()
+           << " draft_tokens=" << draft_tokens_
+           << " min_acc=" << min_accept_
+           << " min_acc_first=" << min_accept_first_
+           << " dfly_adaptive=" << (dfly_adaptive_ ? "1" : "0")
+           << " dfly_conc=" << dfly_max_concurrency_;
+      }
+      if (vision_) {
+        id << " vision=" << vision_->Identity()
+           << " vision_gemm=det"
+           << " vision_lt=" << vision_->LtGemmShapes()
+           << " vision_algo=" << vision_->GemmAlgoIdentity();
+      }
+      tp_model_identity_ = id.str();
+    }
+  }
+
+  [[nodiscard]] bool tp() const noexcept { return model_->IsTp(); }
+
+  // ---- TpTextRunner hooks ----
+  [[nodiscard]] std::string TpModelIdentity() const override {
+    return tp_model_identity_;
+  }
+  [[nodiscard]] bool BeginTpOperation(std::uint64_t index,
+                                      std::string* error) const override {
+    const auto& comm = model_->tp_communicator();
+    return !comm || comm->BeginOperation(index, error);
+  }
+  [[nodiscard]] bool EndTpOperation(std::uint64_t index,
+                                    std::string* error) const override {
+    const auto& comm = model_->tp_communicator();
+    return !comm || comm->EndOperation(index, error);
+  }
+  void AbortTpOperation(std::string_view reason) const noexcept override {
+    const auto& comm = model_->tp_communicator();
+    if (!comm)
+      return;
+    try {
+      comm->Abort(std::string(reason));
+    } catch (...) {
+      comm->Abort({});
+    }
+  }
+
+  [[nodiscard]] std::vector<std::uint8_t> EncodePromptContext(
+      const TextPromptContext& context) const override {
+    const auto* image_ctx = dynamic_cast<const ImageContext*>(&context);
+    if (image_ctx == nullptr || !image_ctx->prompt)
+      throw std::invalid_argument("invalid Hy4 prompt context");
+    const ImagePrompt& p = *image_ctx->prompt;
+    std::vector<std::uint8_t> out;
+    AppendU32(out, kTpImageWireMagic);
+    AppendU32(out, kTpImageWireVersion);
+    AppendU32(out, static_cast<std::uint32_t>(p.images.size()));
+    AppendU32(out, static_cast<std::uint32_t>(p.cache_identity.size()));
+    out.insert(out.end(), p.cache_identity.begin(), p.cache_identity.end());
+    for (const auto& img : p.images) {
+      if (!img.image)
+        throw std::invalid_argument("invalid Hy4 prompt image entry");
+      const core::Image& pix = img.image->pixels;
+      AppendU32(out, img.span.first);
+      AppendU32(out, img.span.height);
+      AppendU32(out, img.span.width);
+      AppendU32(out, pix.width);
+      AppendU32(out, pix.height);
+      out.insert(out.end(), img.image->digest.begin(), img.image->digest.end());
+      out.insert(out.end(), img.prefix_identity.begin(),
+                 img.prefix_identity.end());
+      out.insert(out.end(), pix.pixels.begin(), pix.pixels.end());
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> DecodePromptContext(
+      std::span<const std::uint8_t> bytes) const override {
+    if (!vision_)
+      throw std::invalid_argument(
+          "image input requires the Hy4 Flash --mmproj BF16 sidecar");
+    std::size_t off = 0;
+    if (ReadU32(bytes, off) != kTpImageWireMagic ||
+        ReadU32(bytes, off) != kTpImageWireVersion)
+      throw std::invalid_argument("invalid Hy4 TP image context header");
+    const std::uint32_t num_images = ReadU32(bytes, off);
+    const std::uint32_t cache_id_len = ReadU32(bytes, off);
+    if (cache_id_len > bytes.size() - off || cache_id_len > 1024)
+      throw std::invalid_argument("invalid Hy4 TP image cache identity");
+    auto prompt = std::make_shared<ImagePrompt>();
+    prompt->encoder_identity = vision_->Identity();
+    prompt->cache_identity.assign(bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                                  bytes.begin() + static_cast<std::ptrdiff_t>(off + cache_id_len));
+    off += cache_id_len;
+    constexpr std::size_t kMinImageWireBytes =
+        84u + std::size_t{VisionEncoder::kFactor} * VisionEncoder::kFactor * 3u;
+    if (num_images > (bytes.size() - off) / kMinImageWireBytes)
+      throw std::invalid_argument("invalid Hy4 TP image count");
+    prompt->images.reserve(num_images);
+    std::uint32_t prev_end = 0;
+    for (std::uint32_t i = 0; i < num_images; ++i) {
+      ImageSpan span;
+      span.first = ReadU32(bytes, off);
+      span.height = ReadU32(bytes, off);
+      span.width = ReadU32(bytes, off);
+      const std::uint32_t pix_w = ReadU32(bytes, off);
+      const std::uint32_t pix_h = ReadU32(bytes, off);
+      if (pix_w == 0 || pix_h == 0 ||
+          pix_w % VisionEncoder::kFactor != 0 ||
+          pix_h % VisionEncoder::kFactor != 0 ||
+          std::uint64_t{pix_w} * pix_h > kTpImageMaxPixels ||
+          span.width != pix_w / VisionEncoder::kFactor ||
+          span.height != pix_h / VisionEncoder::kFactor ||
+          span.first < prev_end ||
+          span.first > max_context_ || span.Rows() > max_context_ - span.first)
+        throw std::invalid_argument("invalid Hy4 TP image dimensions or span");
+      if (bytes.size() - off < 64)
+        throw std::invalid_argument("truncated Hy4 TP image digests");
+      auto prepared = std::make_shared<PreparedImage>();
+      prepared->pixels.width = pix_w;
+      prepared->pixels.height = pix_h;
+      std::memcpy(prepared->digest.data(), bytes.data() + off, 32);
+      off += 32;
+      ImagePrompt::Image entry;
+      entry.span = span;
+      std::memcpy(entry.prefix_identity.data(), bytes.data() + off, 32);
+      off += 32;
+      const std::size_t rgb_bytes = std::size_t{pix_w} * pix_h * 3;
+      if (bytes.size() - off < rgb_bytes)
+        throw std::invalid_argument("truncated Hy4 TP image pixels");
+      prepared->pixels.pixels.assign(
+          bytes.begin() + static_cast<std::ptrdiff_t>(off),
+          bytes.begin() + static_cast<std::ptrdiff_t>(off + rgb_bytes));
+      off += rgb_bytes;
+      entry.image = std::move(prepared);
+      prev_end = span.End();
+      prompt->images.push_back(std::move(entry));
+    }
+    if (off != bytes.size())
+      throw std::invalid_argument("trailing bytes in Hy4 TP image context");
+    // Populate pad tokens at image spans so Realign() works identically on rank 1.
+    if (prev_end > 0) {
+      prompt->tokens.assign(prev_end, 0);
+      const std::int32_t pad = model_->ImageToken();
+      for (const auto& img : prompt->images) {
+        std::fill_n(prompt->tokens.begin() + img.span.first, img.span.Rows(),
+                    pad);
+      }
+    }
+    return std::make_shared<ImageContext>(std::move(prompt));
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanPrefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    const auto& hy4 = RequireState(state);
+    if (offset != hy4.position() || offset != hy4.session().Position() ||
+        offset >= prompt.size())
+      return std::nullopt;
+    const std::size_t consumed =
+        StepTokens(hy4, prompt, offset, max_input_tokens);
+    if (consumed == 0)
+      return std::nullopt;
+    return static_cast<std::uint32_t>(
+        std::min<std::size_t>(model_->PassRows(consumed), consumed));
+  }
+
+  [[nodiscard]] TextPrefillStep PrefillPlanned(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::uint32_t plan) const override {
+    return RunPrefill(state, prompt, offset, max_input_tokens, plan);
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      const sampling::SamplerState&, std::size_t occupancy) const override {
+    const auto& hy4 = RequireState(state);
+    if (max_tokens < 2 || hy4.position() >= max_context_)
+      return std::nullopt;
+    const std::size_t occ = std::max<std::size_t>(1, occupancy);
+    const bool allow_dfly = occ <= dfly_max_concurrency_;
+    const std::size_t base_room = std::min<std::size_t>(
+        max_tokens - 1, max_context_ - hy4.position() - 1);
+    const std::size_t dfly_max_rows =
+        occ <= 1 ? Session::kTapRows
+                 : (Session::kTapRows > occ ? Session::kTapRows - occ + 1 : 1);
+    const std::size_t draft_room = std::min<std::size_t>(
+        base_room, dfly_max_rows > 0 ? dfly_max_rows - 1 : 0);
+    std::uint32_t want = 0;
+    if (allow_dfly && drafter_ && hy4.session().TapsReady() && draft_room > 0 &&
+        !hy4.IsDflyCoolingDown(dfly_adaptive_)) {
+      const auto cap = static_cast<std::uint32_t>(
+          std::min<std::size_t>(draft_tokens_, draft_room));
+      want = drafter_->HasConfidenceHead()
+                 ? cap
+                 : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
+    }
+    return want;
+  }
+
+  [[nodiscard]] TextDecodeStep DecodeStepPlanned(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler, std::uint32_t plan) const override {
+    return RunDecodeStep(state, max_tokens, sampler, plan);
+  }
+
+  [[nodiscard]] std::optional<std::uint32_t> PlanDecodeBatch(
+      std::span<const TextRunnerDecode>) const override {
+    // Per-member plans via PlanDecodeStep let each session keep its own
+    // DFly2 adaptive/cooldown state in lockstep across ranks.
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchPlanned(
+      std::span<const TextRunnerDecode> decodes,
+      std::optional<std::uint32_t> plan,
+      std::span<const std::uint32_t> member_plans) const override {
+    return RunDecodeBatch(decodes, plan, member_plans);
   }
 
   [[nodiscard]] std::string ToolDialectId() const override { return std::string(kToolDialectId); }
@@ -392,6 +663,17 @@ public:
     auto& hy4 = RequireState(state);
     if (hy4.session().Position() != position) throw std::logic_error("Hy4 component state position differs");
     hy4.set_position(position);
+    // Materialize any lazy device logits synchronously on the scheduler thread
+    // before an asynchronous prompt snapshot capture can read LastLogits() on a
+    // worker thread concurrently with another slot's Session::Pass.
+    if (position > 0)
+      (void)hy4.session().LastLogits();
+    // Rank 1 reuses slot states across requests while Rank 0 constructs fresh
+    // states per acquisition: reset per-request lookup and DFly state here so
+    // both ranks always start a request with identical PromptLookup indices.
+    hy4.lookup().Clear();
+    hy4.ClearLineView();
+    hy4.ResetDflyTracker();
   }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
@@ -409,13 +691,13 @@ public:
                 .batched_multi_token_decode = true,
                 .batched_multi_token_decode_max_width = kMaxBatchWidth,
                 .prefix_reuse = true,
-                .in_pass_checkpoint = true,
-                .max_in_pass_checkpoints = kMaxInPassCheckpoints,
+                .in_pass_checkpoint = !tp(),
+                .max_in_pass_checkpoints = tp() ? 0 : kMaxInPassCheckpoints,
             },
         .sampling_defaults = SamplingDefaults(),
         .scheduling = {.pass_tokens = std::min<std::size_t>(model_->MaxChunk(),
                                                             kSharedPassTokens),
-                       .max_layer_groups = kMaxPrefillLayerGroups,
+                       .max_layer_groups = tp() ? 1 : kMaxPrefillLayerGroups,
                        .max_yield_decode_width = kMaxBatchWidth},
     };
   }
@@ -432,11 +714,16 @@ public:
     std::optional<std::size_t> session_bytes;
     if (demand != 0)
       session_bytes = model_->SessionStateBytes(max_context_, tap_layers);
+    std::size_t tp_comm_bytes = 0;
+    if (const auto& comm = model_->tp_communicator()) {
+      const auto res = comm->ResidentBytes();
+      tp_comm_bytes = res.device_bytes + res.pinned_host_bytes;
+    }
     return {
         .resident_weights_bytes = static_cast<std::size_t>(
             model_->ResidentBytes() +
             (drafter_ ? drafter_->ResidentBytes() : 0) +
-            (vision_ ? vision_->ResidentBytes() : 0)),
+            (vision_ ? vision_->ResidentBytes() : 0) + tp_comm_bytes),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = session_bytes,
         .temporary_scratch_bytes =
@@ -582,6 +869,12 @@ public:
           consumed = (span.first > offset ? span.first : span.End()) - offset;
       }
     }
+    if (consumed == 0 || offset + consumed > prompt.size() ||
+        consumed > max_input_tokens) {
+      throw std::runtime_error(
+          "Hy4 prefill cannot split indivisible image span within scheduler "
+          "window");
+    }
     return consumed;
   }
 
@@ -607,6 +900,13 @@ public:
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
+    return RunPrefill(state, prompt, offset, max_input_tokens, std::nullopt);
+  }
+
+  [[nodiscard]] TextPrefillStep RunPrefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::optional<std::uint32_t> planned_chunk) const {
     auto& hy4 = RequireState(state);
     if (offset != hy4.position() || offset != hy4.session().Position()) {
       throw std::logic_error(
@@ -620,8 +920,14 @@ public:
     hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
-    const PrefillYieldScope yields(hy4.session(), state);
-    if (!hy4.session().Prompt(tokens, &error))
+    std::optional<PrefillYieldScope> yields;
+    if (!tp())
+      yields.emplace(hy4.session(), state);
+    const bool ok =
+        planned_chunk.has_value()
+            ? hy4.session().PromptWithChunk(tokens, *planned_chunk, &error)
+            : hy4.session().Prompt(tokens, &error);
+    if (!ok)
       throw std::runtime_error("Hy4 prefill failed: " + error);
     hy4.set_position(offset + consumed);
     return {.consumed_tokens = consumed, .decode_ready = offset + consumed == prompt.size()};
@@ -667,7 +973,9 @@ public:
     hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
-    const PrefillYieldScope yields(hy4.session(), state);
+    std::optional<PrefillYieldScope> yields;
+    if (!tp())
+      yields.emplace(hy4.session(), state);
     if (!hy4.session().PromptThrough(tokens, rows, &logits, &error))
       throw std::runtime_error("Hy4 prefill failed: " + error);
     hy4.set_position(*end);
@@ -699,6 +1007,8 @@ public:
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(TextRunnerState& state,
                                                                      sampling::SamplerState& sampler) const override {
+    if (tp())
+      return std::nullopt;
     auto& hy4 = RequireState(state);
     if (hy4.position() >= max_context_) return Stop();
     return Select(hy4, sampler);
@@ -712,6 +1022,62 @@ public:
     hy4.set_position(hy4.position() + 1);
   }
 
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.empty())
+      return;
+    if (advances.size() == 1) {
+      try {
+        Advance(advances[0].state.get(), advances[0].token);
+      } catch (...) {
+        if (!tp() && advances[0].failure != nullptr)
+          *advances[0].failure = std::current_exception();
+        else
+          throw;
+      }
+      return;
+    }
+    std::vector<Hy4TextRunnerState*> states;
+    std::vector<Session*> sessions;
+    std::vector<std::int32_t> token_ids;
+    states.reserve(advances.size());
+    sessions.reserve(advances.size());
+    token_ids.reserve(advances.size());
+    for (const auto& advance : advances) {
+      auto& hy4 = RequireState(advance.state.get());
+      const std::int32_t tok =
+          EngineTokens(std::span(&advance.token, 1)).front();
+      states.push_back(&hy4);
+      sessions.push_back(&hy4.session());
+      token_ids.push_back(tok);
+    }
+    for (std::size_t off = 0; off < advances.size(); off += Model::kVecMax) {
+      const std::size_t count =
+          std::min<std::size_t>(Model::kVecMax, advances.size() - off);
+      std::vector<std::span<const std::int32_t>> spans;
+      spans.reserve(count);
+      for (std::size_t i = 0; i < count; ++i)
+        spans.emplace_back(&token_ids[off + i], 1);
+      std::string error;
+      if (!Session::DecodeBatch(std::span(sessions).subspan(off, count), spans,
+                                &error)) {
+        const auto ex = std::make_exception_ptr(
+            std::runtime_error("Hy4 decode failed: " + error));
+        if (tp())
+          std::rethrow_exception(ex);
+        for (std::size_t i = 0; i < count; ++i) {
+          if (advances[off + i].failure != nullptr)
+            *advances[off + i].failure = ex;
+          else
+            std::rethrow_exception(ex);
+        }
+        continue;
+      }
+      for (std::size_t i = 0; i < count; ++i)
+        states[off + i]->set_position(states[off + i]->position() + 1);
+    }
+  }
+
   // Sample the anchor from the frontier, propose tokens after it, verify
   // anchor and proposals in one pass, and keep the proposals the target's own
   // draws agree with. A disagreeing draw is deferred to the next step, which
@@ -721,8 +1087,15 @@ public:
   // one.
   [[nodiscard]] TextDecodeStep DecodeStep(TextRunnerState& state, std::size_t max_tokens,
                                           sampling::SamplerState& sampler) const override {
-    DecodePlan plan =
-        PrepareDecode(state, max_tokens, sampler, Session::kTapRows, true);
+    return RunDecodeStep(state, max_tokens, sampler, std::nullopt);
+  }
+
+  [[nodiscard]] TextDecodeStep RunDecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler,
+      std::optional<std::uint32_t> planned_dfly) const {
+    DecodePlan plan = PrepareDecode(state, max_tokens, sampler,
+                                    Session::kTapRows, true, 0, planned_dfly);
     DecodePlan* drafting = &plan;
     DraftPlans(std::span(&drafting, 1));
     if (!plan.tokens.empty()) {
@@ -743,6 +1116,13 @@ public:
   // the tokens it would get alone.
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
       std::span<const TextRunnerDecode> decodes) const override {
+    return RunDecodeBatch(decodes, std::nullopt, {});
+  }
+
+  [[nodiscard]] std::vector<TextDecodeStep> RunDecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      std::optional<std::uint32_t> shared_plan,
+      std::span<const std::uint32_t> member_plans) const {
     std::vector<TextDecodeStep> steps(decodes.size());
     std::vector<std::optional<DecodePlan>> plans(decodes.size());
     const bool allow_dfly = decodes.size() <= dfly_max_concurrency_;
@@ -757,10 +1137,17 @@ public:
             : 1;
     for (std::size_t i = 0; i < decodes.size(); ++i) {
       try {
+        std::optional<std::uint32_t> planned_dfly = shared_plan;
+        if (!planned_dfly.has_value() && i < member_plans.size())
+          planned_dfly = member_plans[i];
         plans[i] = PrepareDecode(decodes[i].state.get(), decodes[i].max_tokens,
                                  decodes[i].sampler.get(), copy_rows,
-                                 allow_dfly, dfly_max_rows);
+                                 allow_dfly, dfly_max_rows, planned_dfly);
+      } catch (const sampling::ConstraintRuntimeError&) {
+        steps[i].failure = std::current_exception();
       } catch (...) {
+        if (tp())
+          throw;
         steps[i].failure = std::current_exception();
       }
     }
@@ -778,6 +1165,8 @@ public:
           DraftPlans(drafting,
                      static_cast<std::uint32_t>(Session::kTapRows - used_rows));
         } catch (...) {
+          if (tp())
+            throw;
           for (std::size_t i = 0; i < decodes.size(); ++i) {
             if (plans[i] && plans[i]->draft_count != 0) {
               steps[i].failure = std::current_exception();
@@ -827,6 +1216,8 @@ public:
       }
       std::string error;
       const bool ok = Session::DecodeBatch(sessions, tokens, &error);
+      if (!ok && tp())
+        throw std::runtime_error("Hy4 decode failed: " + error);
       const auto t2 = std::chrono::steady_clock::now();
       for (const std::size_t i : group) {
         if (!ok) {
@@ -898,10 +1289,11 @@ private:
   // DFly2's drafts; without any the step is a plain one.
   // At most `max_rows` tokens in all: a session sharing a pass with others
   // proposes at most its share of the pass's rows.
-  DecodePlan PrepareDecode(TextRunnerState& state, std::size_t max_tokens,
-                           sampling::SamplerState& sampler,
-                           std::size_t max_rows, bool allow_dfly,
-                           std::size_t dfly_max_rows = 0) const {
+  DecodePlan PrepareDecode(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler, std::size_t max_rows, bool allow_dfly,
+      std::size_t dfly_max_rows = 0,
+      std::optional<std::uint32_t> planned_dfly = std::nullopt) const {
     DecodePlan plan{
         .hy4 = &RequireState(state), .sampler = &sampler, .work = sampler};
     auto& hy4 = *plan.hy4;
@@ -938,8 +1330,19 @@ private:
     }
     // DFly2 drafts on after forced tokens that leave room in its block.
     std::uint32_t draft_count = 0;
-    if (allow_dfly && !anchor.stop && drafter_ && session.TapsReady() &&
-        draft_room > 0 && !hy4.ShouldSkipDfly(dfly_adaptive_)) {
+    if (planned_dfly.has_value()) {
+      if (*planned_dfly == 0) {
+        hy4.TickDflyCooldown(dfly_adaptive_);
+      } else if (!anchor.stop && drafter_ && session.TapsReady() &&
+                 draft_room > 0) {
+        const std::uint32_t want = std::min<std::uint32_t>(
+            *planned_dfly, static_cast<std::uint32_t>(draft_room));
+        if (plan.proposals.empty() ||
+            (plan.forced && plan.proposals.size() < want))
+          draft_count = want;
+      }
+    } else if (allow_dfly && !anchor.stop && drafter_ && session.TapsReady() &&
+               draft_room > 0 && !hy4.ShouldSkipDfly(dfly_adaptive_)) {
       const auto cap = static_cast<std::uint32_t>(
           std::min<std::size_t>(draft_tokens_, draft_room));
       const std::uint32_t want =
@@ -1252,10 +1655,10 @@ private:
   // and plain or grammar-constrained softmax draws. Returns false when host
   // logits are required (logprobs, filters, penalties, uncached grammar state
   // or degenerate softmax).
-  static bool TryDeviceSample(const Session& session,
-                              std::optional<std::uint32_t> row,
-                              sampling::SamplerState& sampler,
-                              std::int32_t* out_token) {
+  bool TryDeviceSample(const Session& session,
+                       std::optional<std::uint32_t> row,
+                       sampling::SamplerState& sampler,
+                       std::int32_t* out_token) const {
     const auto& cfg = sampler.config();
     if (cfg.logprobs)
       return false;
@@ -1274,8 +1677,14 @@ private:
       *out_token = *argmax;
       return true;
     }
-    if (cfg.can_use_unmodified_argmax() && !cfg.penalties_enabled() &&
-        sampler.NeedsConstraintMask()) {
+    // In TP=2, never make device-vs-host sampling depend on the ephemeral
+    // TokenConstraint LRU (CachedConstraintBitmask), because GPU head_select
+    // uses Gumbel-max whereas host SamplerState::Sample uses inverse-CDF; an
+    // asymmetric LRU hit/miss across ranks would draw different tokens.
+    if (tp() && sampler.NeedsConstraintMask())
+      return false;
+    if (cfg.temperature == 0.0f && !sampler.ForcedToken() &&
+        !cfg.penalties_enabled() && sampler.NeedsConstraintMask()) {
       const auto mask = sampler.CachedConstraintBitmask();
       if (!mask || !mask->restricts)
         return false;
@@ -1345,17 +1754,21 @@ private:
   // Earlier turns' images, prepared once (image_cache.hpp).
   mutable ImageCache image_cache_;
   std::uint32_t draft_tokens_{0};
+  static float EnvFloat(const char* name, float fallback) noexcept {
+    const char* raw = std::getenv(name);
+    if (!raw || *raw == '\0')
+      return fallback;
+    char* end = nullptr;
+    const float v = std::strtof(raw, &end);
+    return (end != raw && std::isfinite(v)) ? v : fallback;
+  }
   // Draft while the confidence head's chance that every draft so far is
   // accepted stays at least this (HY4_DFLY_MIN_ACCEPT overrides).
-  float min_accept_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT"), nullptr)
-          : kDefaultMinAccept};
+  float min_accept_{EnvFloat("HY4_DFLY_MIN_ACCEPT", kDefaultMinAccept)};
   float min_accept_first_{
-      std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST")
-          ? std::strtof(std::getenv("HY4_DFLY_MIN_ACCEPT_FIRST"), nullptr)
-          : (std::getenv("HY4_DFLY_MIN_ACCEPT") ? min_accept_
-                                                : kDefaultMinAcceptFirst)};
+      EnvFloat("HY4_DFLY_MIN_ACCEPT_FIRST",
+               std::getenv("HY4_DFLY_MIN_ACCEPT") ? min_accept_
+                                                  : kDefaultMinAcceptFirst)};
   bool dfly_adaptive_{
       std::getenv("HY4_DFLY_ADAPTIVE")
           ? std::strtol(std::getenv("HY4_DFLY_ADAPTIVE"), nullptr, 10) != 0
@@ -1378,12 +1791,12 @@ private:
   std::uint32_t max_context_;
   std::size_t sessions_;
   cache::Identity component_identity_;
+  std::string tp_model_identity_;
 };
 
-}  // namespace
-
-std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerOptions& options,
-                                                          std::string* error) {
+std::shared_ptr<ext::TextModelRunner> CreateRunner(
+    const ext::TextRunnerOptions& options,
+    std::shared_ptr<distributed::TpCommunicator> tp_comm, std::string* error) {
   const auto set_error = [&](std::string message) {
     if (error != nullptr) *error = std::move(message);
   };
@@ -1422,6 +1835,10 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     return nullptr;
   }
   const bool is_exl3 = exl3::IsHy4FlashExl3Pack(options.model_path);
+  if (is_exl3 && tp_comm) {
+    set_error("Hy4 Flash TP=2 currently supports GGUF models only");
+    return nullptr;
+  }
   std::shared_ptr<const core::GgufReader> reader = options.reader;
   std::string load_error;
   std::unique_ptr<Tokenizer> tokenizer;
@@ -1464,7 +1881,7 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
     return nullptr;
   }
   std::unique_ptr<Model> loaded =
-      Model::Load(options.model_path, &load_error, max_context);
+      Model::Load(options.model_path, &load_error, max_context, tp_comm);
   if (!loaded) {
     set_error("Failed to load Hy4 Flash: " + load_error);
     return nullptr;
@@ -1506,7 +1923,8 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
   std::shared_ptr<VisionEncoder> vision;
   if (!vision_path.empty()) {
     std::unique_ptr<VisionEncoder> loaded_vision = VisionEncoder::Load(
-        vision_path, model->config().n_embd, model->stream(), &load_error);
+        vision_path, model->config().n_embd, model->stream(), &load_error,
+        model->IsTp());
     if (!loaded_vision) {
       set_error("Failed to load the Hy4 Flash vision sidecar: " + load_error);
       return nullptr;
@@ -1527,25 +1945,62 @@ std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerO
             "/" + std::to_string(VisionEncoder::kGemmShapes));
   }
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
+  std::string tp_artifact_id;
   try {
-    if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
-      model_fingerprint =
-          is_exl3 ? model->Exl3Identity() : core::GgufIdentityHex(*reader);
+    if (!is_exl3 && (tp_comm || (!options.disk_cache.directory.empty() &&
+                                 model_fingerprint.empty()))) {
+      const std::string gguf_hex = core::GgufIdentityHex(*reader);
+      if (!options.disk_cache.directory.empty() && model_fingerprint.empty())
+        model_fingerprint = gguf_hex;
+      if (tp_comm)
+        tp_artifact_id = gguf_hex;
+    } else if (is_exl3 && !options.disk_cache.directory.empty() &&
+               model_fingerprint.empty()) {
+      model_fingerprint = model->Exl3Identity();
     }
     const std::string name(
         is_exl3 ? std::string("Hy4 Flash EXL3")
                 : std::string(reader->GetMetadataString("general.name")
                                   .value_or("Hy4 Flash")));
-    server::Logger::Info("loader", "event=hy4_loaded resident_bytes=" + std::to_string(model->ResidentBytes()) +
-                                       " context=" + std::to_string(max_context));
+    server::Logger::Info("loader",
+                         "event=hy4_loaded resident_bytes=" +
+                             std::to_string(model->ResidentBytes()) +
+                             " context=" + std::to_string(max_context) +
+                             (tp_comm ? (" tp_rank=" +
+                                         std::to_string(tp_comm->rank()))
+                                      : ""));
     return std::make_shared<Hy4TextRunner>(
         std::move(model), std::move(tokenizer), name, max_context,
         std::move(model_fingerprint), options.session_count, std::move(drafter),
-        draft_tokens, std::move(vision));
+        draft_tokens, std::move(vision), std::move(tp_artifact_id));
   } catch (const std::exception& e) {
     set_error(std::string("Hy4 load failed: ") + e.what());
     return nullptr;
   }
+}
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateHy4TextRunner(const ext::TextRunnerOptions& options,
+                                                          std::string* error) {
+  return CreateRunner(options, nullptr, error);
+}
+
+std::shared_ptr<ext::TextModelRunner> CreateHy4TpTextRunner(
+    const ext::TextRunnerOptions& options,
+    const ext::experimental::TpPair& pair, std::string* error) {
+  if (pair.world_size != 2 || pair.rank > 1 || pair.bootstrap == nullptr) {
+    if (error != nullptr)
+      *error = "Hy4 Flash TP requires two ranks over an RDMA communicator";
+    return nullptr;
+  }
+  auto communicator = gufo::distributed::CreatePairCommunicator(pair, error);
+  if (communicator == nullptr)
+    return nullptr;
+  server::Logger::Info("tp", "event=tp_communicator rank=" +
+                                 std::to_string(pair.rank) + " " +
+                                 communicator->Describe());
+  return CreateRunner(options, std::move(communicator), error);
 }
 
 }  // namespace gufo::models::hy4_flash

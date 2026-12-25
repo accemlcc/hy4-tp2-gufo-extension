@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.0 (2026-12-25)
+
+Initial standalone `hy4flash_tp2` release, built on upstream
+[franzmoca/hy4-gufo-extension](https://github.com/franzmoca/hy4-gufo-extension)
+`v0.6.0` for Gufo `v0.45.0` (extension API `0.3.138`).
+
+- **Distinct extension identity:** named `hy4flash_tp2` (provider `hy4flash-tp2`,
+  model IDs `Hy4 Flash TP2` / `Hy4.1 Flash TP2`) so it never collides in naming
+  or versioning with upstream `hy4flash`; keeps the same `gguf:hy_v4_flash`
+  artifact keys so Gufo refuses installing both into the same store directory
+  (install into a dedicated `GUFO_EXTENSIONS_DIR` to keep upstream `hy4flash`
+  untouched).
+- **Two-machine tensor parallelism (`TP=2`) for GGUF models:** splits all 15
+  per-layer backbone tensors (attention projections, sinks, gates, dense FFNs,
+  routed and shared MoE experts) 50/50 across two Strix Halo machines over USB4
+  RDMA (`46.5 GiB` resident backbone per box instead of `90.8 GiB`), with
+  rank-symmetric BF16 AllReduce (`HY4_TP_ALLREDUCE_FP32=1` opt-in for FP32),
+  `MlaPrefill<16>` for 12-layer sparse attention, lockstep DFly2.1 drafting,
+  batched `AdvanceBatch`, deterministic Vision GEMM identity verification, and
+  separate TP component-cache numerics keys.
+- **Engram formats:** added `IQ4_NL` and `Q8_0` Engram dequantization kernels
+  alongside `F8_E4M3`, `Q5_0`, and EXL3 (e.g. for Xylolabs `Q6_K` / `Q8_0`
+  GGUFs).
+- **Standalone module packaging:** vendors Gufo 0.45.0's MIT RDMA communicator
+  (`pair/`) for `gufo extension install` module builds (no `--replace-builtin`
+  needed because `hy4flash_tp2` is not a Gufo built-in).
+- **Hardening & tests:** fixed `MlaPrefill64` `steps == 0` barrier sync,
+  `engram_dim == 0` guard, synchronous logits flush before async snapshot
+  capture, deterministic constrained sampling under TP=2, fast RDMA abort on
+  HIP launch errors, and added GPU kernel tests for `MlaPrefill<16>`,
+  `MlaPrefill64<32>`, `IQ4_NL`/`Q8_0` Engram, and BF16 AllReduce commutativity.
+
+---
+
+### Upstream history (`franzmoca/hy4-gufo-extension`)
+
 ## 0.6.0 (2026-12-25)
 
 Built on Gufo v0.45.0; needs extension API 0.3.93 or later.

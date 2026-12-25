@@ -45,15 +45,21 @@ public:
   VisionEncoder& operator=(const VisionEncoder&) = delete;
 
   /// `out_width` is the language model's hidden size; work runs on `stream`.
+  /// With `deterministic`, skips wall-clock hipBLASLt timing so TP=2 ranks
+  /// choose identical GEMM kernels.
   [[nodiscard]] static std::unique_ptr<VisionEncoder> Load(
       const std::string& path, std::uint32_t out_width, hipStream_t stream,
-      std::string* error);
+      std::string* error, bool deterministic = false);
   /// SHA-256 (hex) of the GGUF file, computed once.
   [[nodiscard]] const std::string& Identity() const;
   [[nodiscard]] std::uint64_t ResidentBytes() const { return resident_bytes_; }
   /// GEMM shapes on hipBLASLt, of kGemmShapes; the rest use hipBLAS.
   [[nodiscard]] std::size_t LtGemmShapes() const {
     return gemm_->TunedShapes();
+  }
+  /// SHA-256 fingerprint of hipBLASLt version and selected per-shape algos.
+  [[nodiscard]] std::string GemmAlgoIdentity() const {
+    return gemm_->AlgoIdentity();
   }
   static constexpr std::size_t kGemmShapes = 7;
 

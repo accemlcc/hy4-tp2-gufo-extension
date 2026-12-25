@@ -5,6 +5,7 @@
 #include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -12,7 +13,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
+#include <gufo/ext/experimental/tp_communicator.hpp>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -311,14 +314,24 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
   if (resident == 0)
     resident = n;
   const Config& c = config_;
-  const std::uint32_t hmax = *std::max_element(c.n_head.begin(), c.n_head.end());
+  std::uint32_t hmax = 0;
+  std::uint64_t attn_work_max = 0;
+  for (std::uint32_t il = 0; il < c.n_layer; ++il) {
+    const std::uint32_t lh = LocalHeads(il);
+    hmax = std::max(hmax, lh);
+    attn_work_max =
+        std::max(attn_work_max, hy4_mla_attention_work(kVecMax, lh, c.idx_top_k));
+  }
   const std::uint32_t dk = c.kv_lora + c.n_rot;
   const std::uint32_t modules = static_cast<std::uint32_t>(c.engram_layers.size());
   const std::uint32_t cols = c.engram_layers.empty() ? 0 : c.EngramCols();
+  const std::uint32_t local_ff_dense = LocalFfDense();
+  const std::uint32_t local_ff_exp = LocalFfExp();
   auto ffn = [&](std::size_t rows) {
     return std::max<std::size_t>(
-        std::size_t{c.n_ff_dense} * rows,
-        std::size_t{c.n_expert_used} * rows * std::max(c.n_ff_exp, c.n_latent));
+        std::size_t{local_ff_dense} * rows,
+        std::size_t{c.n_expert_used} * rows *
+            std::max(local_ff_exp, c.n_latent));
   };
   auto plan = [&](std::size_t rows) {
     const std::size_t slots = std::size_t{c.n_expert_used} * rows;
@@ -457,7 +470,7 @@ bool Model::AllocScratchRows(Scratch& s, std::uint32_t n,
             return std::min<std::size_t>(n, kVecMax) * c.n_vocab;
           }) &&
       HostAlloc(&s.host_h, std::size_t{n} * c.hc * c.n_embd, owned);
-  s.attn_work_floats = hy4_mla_attention_work(kVecMax, hmax, c.idx_top_k);
+  s.attn_work_floats = attn_work_max;
   return ok &&
          Dev(&s.attn_work, [&](std::size_t) { return s.attn_work_floats; });
 }
@@ -588,6 +601,8 @@ bool Model::BuildHeadScreen(std::string* error) {
   if (hy4_head_sketch(static_cast<const std::uint16_t*>(w.data), rows, sketch,
                       stream_) != 0) {
     (void)hipFree(sketch);
+    if (IsTp())
+      return Fail(error, "hy4 tp: LM head sketch failed (set HY4_HEAD_SCREEN=0 on both ranks to disable)");
     std::fprintf(stderr, "hy4: the LM head has no sketch, reading it whole\n");
     return true;
   }
@@ -840,7 +855,9 @@ bool Session::EnsureLogits(std::string* error) const {
 }
 
 std::vector<float>& Session::LastLogits() {
-  (void)EnsureLogits(nullptr);
+  std::string err;
+  if (!EnsureLogits(&err))
+    throw std::runtime_error("hy4: LastLogits failed: " + err);
   return last_logits_;
 }
 
@@ -869,6 +886,8 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                          expected_words * sizeof(std::uint32_t),
                          hipMemcpyHostToDevice, st) != hipSuccess) {
         (void)hipGetLastError();
+        if (model_->IsTp())
+          throw std::runtime_error("hy4 tp: device sample mask upload failed");
         return false;
       }
       model_->sample_mask_words_.assign(mask, mask + expected_words);
@@ -896,6 +915,8 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                        st) != hipSuccess ||
         hipStreamSynchronize(st) != hipSuccess) {
       (void)hipGetLastError();
+      if (model_->IsTp())
+        throw std::runtime_error("hy4 tp: device head sampling failed");
       return false;
     }
     drawn = model_->argmax_host_[0];
@@ -908,8 +929,12 @@ bool Session::DeviceSample(std::uint32_t row, const std::uint32_t* mask,
       model_->decode_scratch_->logits + std::size_t{logits_row0_ + row} * vocab;
   auto* out = static_cast<hy4_sample_result*>(model_->sample_out_host_);
   if (hy4_sample_row(row_ptr, vocab, mask ? model_->sample_mask_ : nullptr,
-                     temperature, u, model_->sample_scratch_, out, st) != 0)
+                     temperature, u, model_->sample_scratch_, out, st) != 0) {
+    (void)hipGetLastError();
+    if (model_->IsTp())
+      throw std::runtime_error("hy4 tp: device row sampling failed");
     return false;
+  }
   if (out->degenerate || out->token < 0 ||
       static_cast<std::uint32_t>(out->token) >= vocab)
     return false;
@@ -928,6 +953,7 @@ bool Session::DeviceSampleLast(const std::uint32_t* mask,
 
 void Session::Reset() {
   ClearResidentLogits();
+  ++reset_gen_;
   history_.clear();
   rope_.clear();
   rope_delta_ = 0;
@@ -945,6 +971,7 @@ void Session::Reset() {
 
 std::int32_t* Session::BeginRestore(std::uint32_t tokens) {
   ClearResidentLogits();
+  ++reset_gen_;
   std::string ensure_error;
   if (!EnsureRows(tokens, &ensure_error))
     return nullptr;
@@ -953,6 +980,12 @@ std::int32_t* Session::BeginRestore(std::uint32_t tokens) {
   last_logits_.assign(model_->config().n_vocab, 0.0f);
   tap_ready_ = false;
   return history_.data();
+}
+
+Session::Session(Model* model, std::uint32_t max_context)
+    : model_(model), max_context_(max_context) {
+  static std::atomic<std::uint64_t> next_id{1};
+  session_id_ = next_id.fetch_add(1, std::memory_order_relaxed);
 }
 
 Session::~Session() {
@@ -965,7 +998,8 @@ Session::~Session() {
 
 bool Session::Evaluate(std::span<const std::int32_t> tokens,
                        std::vector<float>* logits, bool all_logits,
-                       std::string* error, bool prompt) {
+                       std::string* error, bool prompt,
+                       std::uint32_t fixed_chunk) {
   prompt_pass_ = prompt;
   struct Reset {
     bool& flag;
@@ -975,11 +1009,22 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
   std::vector<float> part;
   // Other passes release the wide prompt rows (Pass), so with demand-mapped
   // scratch they take at most the resident rows.
-  const std::size_t chunk =
-      prompt ? model_->PassRows(tokens.size())
-      : model_->arena_
-          ? std::min<std::size_t>(model_->MaxChunk(), Model::kResidentRows)
-          : model_->MaxChunk();
+  std::size_t chunk = 0;
+  if (prompt && fixed_chunk > 0) {
+    if (fixed_chunk > model_->MaxChunk())
+      return Fail(error, "hy4: planned prefill chunk exceeds max_chunk");
+    const auto need = static_cast<std::uint32_t>(
+        std::min<std::size_t>(fixed_chunk, tokens.size()));
+    if (!model_->EnsureWidePasses(need, error))
+      return false;
+    chunk = fixed_chunk;
+  } else {
+    chunk =
+        prompt ? model_->PassRows(tokens.size())
+        : model_->arena_
+            ? std::min<std::size_t>(model_->MaxChunk(), Model::kResidentRows)
+            : model_->MaxChunk();
+  }
   for (std::size_t i = 0; i < tokens.size(); i += chunk) {
     const std::size_t n = std::min<std::size_t>(chunk, tokens.size() - i);
     const bool last = i + n == tokens.size();
@@ -1076,9 +1121,14 @@ bool Session::DecodeBatch(std::span<Session* const> sessions,
 }
 
 std::span<const float> Session::PassLogits(std::uint32_t row) const {
-  (void)EnsureLogits(nullptr);
+  std::string err;
+  if (!EnsureLogits(&err))
+    throw std::runtime_error("hy4: PassLogits failed: " + err);
   const std::size_t v = model_->config().n_vocab;
-  return std::span<const float>(pass_logits_).subspan(row * v, v);
+  const std::size_t off = std::size_t{row} * v;
+  if (off + v > pass_logits_.size())
+    throw std::out_of_range("hy4: PassLogits row out of range");
+  return std::span<const float>(pass_logits_).subspan(off, v);
 }
 
 void Session::Keep(std::uint32_t tokens) {
@@ -1313,9 +1363,110 @@ void Model::ReleaseWidePasses() const {
     arena_->ReleaseTransient();
 }
 
+bool Model::EnsureWidePasses(std::uint32_t rows, std::string* error) const {
+  if (rows > max_chunk_)
+    return Fail(error, "hy4: planned prefill pass exceeds max chunk");
+  const std::uint32_t resident = std::min(max_chunk_, kResidentRows);
+  if (rows <= resident || !arena_ || arena_->transient_mapped())
+    return true;
+  return arena_->MapTransient(error);
+}
+
+bool Model::TpAllReduce(float* data, std::uint64_t count, hipStream_t stream,
+                        std::string* error) const {
+  if (!tp_comm_ || count == 0)
+    return true;
+  if (!tp_allreduce_fp32_ && (count & 1u) != 0)
+    return Fail(error, "hy4 tp: BF16 AllReduce count must be even");
+  const std::uint64_t elem_bytes = tp_allreduce_fp32_ ? 4u : 2u;
+  const std::uint64_t max_elems =
+      (static_cast<std::uint64_t>(tp_comm_->MaxPartialBytes()) /
+       (elem_bytes * 8u)) *
+      8u;
+  if (max_elems == 0)
+    return Fail(error, "hy4 tp: communicator partial window too small");
+  struct InFlight {
+    distributed::TpCommunicator::QueuedPartial qp{};
+    float* ptr = nullptr;
+    std::uint64_t elems = 0;
+  };
+  InFlight ring[2];
+  std::size_t head = 0;
+  std::size_t tail = 0;
+  const auto abort_on_fail = [&](const char* reason) -> bool {
+    tp_comm_->Abort(reason);
+    return Fail(error, reason);
+  };
+  const auto finish_oldest = [&]() -> bool {
+    const InFlight& item = ring[head & 1];
+    ++head;
+    distributed::WaitValue(item.qp.arrived, item.qp.value, item.qp.wait_ticks,
+                           item.qp.timed_out, stream);
+    if (tp_allreduce_fp32_) {
+      distributed::AddPeerPartial(item.qp.peer, item.ptr,
+                                  static_cast<std::size_t>(item.elems), stream);
+      if (hipGetLastError() != hipSuccess)
+        return abort_on_fail("hy4 tp: FP32 AddPeerPartial launch failed");
+    } else {
+      if (hy4_tp_add_peer_bf16(
+              reinterpret_cast<const std::uint16_t*>(item.qp.peer), item.ptr,
+              item.elems, stream) != 0) {
+        return abort_on_fail("hy4 tp: BF16 AddPeerPartial launch failed");
+      }
+    }
+    return true;
+  };
+  for (std::uint64_t off = 0; off < count; off += max_elems) {
+    if (tail - head == 2 && !finish_oldest())
+      return false;
+    const std::uint64_t elems = std::min(max_elems, count - off);
+    const std::size_t bytes = static_cast<std::size_t>(elems * elem_bytes);
+    InFlight& slot = ring[tail & 1];
+    if (!tp_comm_->QueuePartial(bytes, &slot.qp, error)) {
+      if (head < tail)
+        tp_comm_->Abort("hy4 tp: QueuePartial failed with exchanges in flight");
+      return false;
+    }
+    slot.ptr = data + off;
+    slot.elems = elems;
+    if (tp_allreduce_fp32_) {
+      distributed::StagePartial(slot.ptr, slot.qp.send,
+                                static_cast<std::size_t>(elems),
+                                slot.qp.arrivals, slot.qp.ready,
+                                slot.qp.arrived, slot.qp.value, stream);
+      if (hipGetLastError() != hipSuccess)
+        return abort_on_fail("hy4 tp: FP32 StagePartial launch failed");
+    } else {
+      if (hy4_tp_stage_bf16(
+              slot.ptr, reinterpret_cast<std::uint16_t*>(slot.qp.send), elems,
+              slot.qp.arrivals, slot.qp.ready, slot.qp.arrived, slot.qp.value,
+              stream) != 0) {
+        return abort_on_fail("hy4 tp: BF16 StagePartial launch failed");
+      }
+    }
+    ++tail;
+  }
+  while (head < tail) {
+    if (!finish_oldest())
+      return false;
+  }
+  return true;
+}
+
 bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
   Session& first = *parts.front().session;
   Model& m = *first.model_;
+  // Any early error return inside Pass can leave queued collectives in flight
+  // on the GPU stream; abort the communicator immediately so neither the RDMA
+  // worker thread nor the peer hangs until exchange_timeout.
+  struct TpPassGuard {
+    distributed::TpCommunicator* comm;
+    bool completed = false;
+    ~TpPassGuard() {
+      if (comm && !completed)
+        comm->Abort("hy4 tp: pass failed before collective completion");
+    }
+  } tp_pass_guard{m.tp_comm_.get()};
   const Config& c = m.config_;
   const Weights& w = m.weights_;
   hipStream_t st = m.stream_;
@@ -1386,8 +1537,9 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                              2 * std::size_t{n} * sizeof(std::int32_t),
                              hipMemcpyHostToDevice, st));
   // Layers after which a prompt pass yields to the host's decode rounds.
+  // Disabled in TP=2 so ranks never diverge mid-forward across collectives.
   std::vector<std::uint32_t> yield_after;
-  if (prompt && first.yield_ && first.yield_groups_ > 1) {
+  if (prompt && !m.IsTp() && first.yield_ && first.yield_groups_ > 1) {
     for (std::size_t k = 1; k < first.yield_groups_; ++k) {
       const auto layer =
           static_cast<std::uint32_t>(k * c.n_layer / first.yield_groups_) - 1;
@@ -1571,6 +1723,20 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
             s.engram_valid + std::size_t(e) * n * cols,
             l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
             kEngramEps, st));
+      } else if (m.engram_type_ == HY4_TYPE_IQ4_NL) {
+        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
+        HY4_CHECK(hy4_engram_rows_iq4_nl(
+            s.engram_rows + std::size_t(e) * n * row_stride,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
+      } else if (m.engram_type_ == HY4_TYPE_Q8_0) {
+        const std::size_t row_stride = std::size_t(cols) * m.engram_row_bytes_;
+        HY4_CHECK(hy4_engram_rows_q8_0(
+            s.engram_rows + std::size_t(e) * n * row_stride,
+            s.engram_valid + std::size_t(e) * n * cols,
+            l.engram_lookup_norm.f32(), s.engram_normed, n, cols, c.engram_dim,
+            kEngramEps, st));
       } else {
         HY4_CHECK(hy4_engram_rows(s.engram_rows + std::size_t(e) * n * width,
                                   s.engram_valid + std::size_t(e) * n * cols,
@@ -1704,6 +1870,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                sizeof(std::int32_t), hipMemcpyDeviceToHost,
                                st));
       HY4_CHECK(hipStreamSynchronize(st));
+      if (m.tp_comm_ && !m.tp_comm_->CheckQueued(error))
+        return false;
       Session& se = *parts.front().session;
       const std::uint64_t gen = ++m.logits_gen_;
       se.logits_gen_ = gen;
@@ -1722,6 +1890,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                                std::size_t{n} * sizeof(std::int32_t),
                                hipMemcpyDeviceToHost, st));
       HY4_CHECK(hipStreamSynchronize(st));
+      if (m.tp_comm_ && !m.tp_comm_->CheckQueued(error))
+        return false;
       const std::uint64_t gen = ++m.logits_gen_;
       for (const Rows& part : rows) {
         Session& se = *part.session;
@@ -1788,6 +1958,8 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
       }
     }
     HY4_CHECK(hipStreamSynchronize(st));
+    if (m.tp_comm_ && !m.tp_comm_->CheckQueued(error))
+      return false;
     for (const Rows& part : rows)
       part.session->ClearResidentLogits();
   }
@@ -1799,6 +1971,7 @@ bool Session::Pass(std::span<const PassPart> parts, std::string* error) {
                     se.chunk_rope_.end());
     se.rope_delta_ = se.chunk_delta_;
   }
+  tp_pass_guard.completed = true;
   return true;
 }
 
@@ -1868,7 +2041,7 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
   const Exec ex{st, m.blas_, first.prompt_pass_, m.gemv_scratch_,
                 m.exl3_scratch_.xh ? &m.exl3_scratch_ : nullptr};
   const bool batched = n > Model::kVecMax || first.prompt_pass_;
-  const std::uint32_t heads = c.n_head[il];
+  const std::uint32_t heads = m.LocalHeads(il);
   const std::uint32_t dk = c.kv_lora + c.n_rot;
   const std::uint32_t nope = c.head_k - c.n_rot;
   const float base = c.is_swa[il] ? c.rope_base_swa : c.rope_base;
@@ -1970,6 +2143,8 @@ bool Session::Attention(std::span<const Rows> parts, std::uint32_t il,
     if (n == 1 && il >= c.n_dense_lead)
       m.ReadAhead(kReadAheadShared, l.gate_shexp, &l.up_shexp);
   }
+  if (m.IsTp() && !m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error))
+    return false;
   // Decode passes norm s.y in the next boundary (hy4_hc_decode).
   if (batched)
     HY4_CHECK(hy4_rms_norm(s.y, l.attn_post_norm.f32(), s.y, n, c.n_embd,
@@ -1985,7 +2160,7 @@ bool Session::Attend(std::uint32_t il, std::uint32_t row0, std::uint32_t n,
   Model::Scratch& s = *scratch_;
   hipStream_t st = m.stream_;
   const bool batched = s.batched;
-  const std::uint32_t heads = c.n_head[il];
+  const std::uint32_t heads = m.LocalHeads(il);
   const std::uint32_t dk = c.kv_lora + c.n_rot;
   const std::int32_t* pos = s.pos + row0;
   if (!kv_stored) {
@@ -2165,7 +2340,7 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
   };
 
   if (il < c.n_dense_lead) {
-    const std::uint32_t f = c.n_ff_dense;
+    const std::uint32_t f = m.LocalFfDense();
     if (batched && f16_quant(l.ffn_down, c.n_embd, f)) {
       if (!MatVecPair(l.ffn_gate, s.ffn_a, f, l.ffn_up, s.ffn_b, f, s.cur,
                       c.n_embd, n, ex, error, cur_half))
@@ -2192,13 +2367,15 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       if (!MatVec(l.ffn_down, s.ffn_c, s.y, c.n_embd, f, n, ex, error))
         return false;
     }
+    if (m.IsTp() && !m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error))
+      return false;
     if (batched)
       HY4_CHECK(hy4_rms_norm(s.y, l.ffn_post_norm.f32(), s.y, n, c.n_embd,
                              c.n_embd, c.rms_eps, st));
     return true;
   }
 
-  const std::uint32_t f = c.n_ff_exp;
+  const std::uint32_t f = m.LocalFfExp();
   const std::uint32_t used = c.n_expert_used;
   // In batched MoE prefill, s.ffn_b is unused by the routed path (which writes
   // SwiGLU outputs directly to s.ffn_c), so a non-EXL3 shared expert can run
@@ -2352,8 +2529,16 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       HY4_CHECK(hipStreamWaitEvent(st, m.side_done_, 0));
       side_guard.active = false;
     }
-    HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
-                               c.n_embd, c.rms_eps, st));
+    if (m.IsTp()) {
+      HY4_CHECK(hy4_add(s.y, s.shared, s.y, std::uint64_t{n} * c.n_embd, st));
+      if (!m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error))
+        return false;
+      HY4_CHECK(hy4_rms_norm(s.y, l.ffn_post_norm.f32(), s.y, n, c.n_embd,
+                             c.n_embd, c.rms_eps, st));
+    } else {
+      HY4_CHECK(hy4_add_rms_norm(s.y, s.shared, l.ffn_post_norm.f32(), s.y, n,
+                                 c.n_embd, c.rms_eps, st));
+    }
     return true;
   }
   if (!MatVec(l.routed_down, s.cur, s.latent, c.n_latent, c.n_embd, n, ex,
@@ -2388,8 +2573,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
       return Fail(error, "hy4: EXL3 routed down GEMV failed");
     read_next_layer();
     HY4_CHECK(hy4_sum_slots(s.ffn_c, s.moe, n, used, c.n_latent, st));
-    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
-                     ex, error);
+    if (!MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                   ex, error))
+      return false;
+    return !m.IsTp() ||
+           m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error);
   }
   // FP32 expert GEMVs: SwiGLU(gate, up) times the route weight, then down.
   // A verify pass reads each expert's rows once and gives every slot the
@@ -2415,8 +2603,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                slots, n, st));
     read_next_layer();
     HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
-    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
-                     ex, error);
+    if (!MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                   ex, error))
+      return false;
+    return !m.IsTp() ||
+           m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error);
   }
   // A verify pass must compute what one-token decoding would. The shared
   // kernels give each slot the one-token launches' arithmetic and read each
@@ -2443,8 +2634,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                           s.ffn_c, s.ids, s.ffn_a, k_, f_,
                                           static_cast<int>(n * used), e_, st));
     HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
-    return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
-                     ex, error);
+    if (!MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                   ex, error))
+      return false;
+    return !m.IsTp() ||
+           m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error);
   }
   // One-token decoding: one token per launch.
   for (std::uint32_t t = 0; t < n; ++t) {
@@ -2464,8 +2658,11 @@ bool Session::Ffn(std::uint32_t il, std::uint32_t n, std::string* error) {
                                   static_cast<int>(c.n_latent), static_cast<int>(f), static_cast<int>(n * used),
                                   static_cast<int>(c.n_expert), 1, st));
   HY4_CHECK(hy4_sum_slots(s.ffn_a, s.moe, n, used, c.n_latent, st));
-  return MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
-                   ex, error);
+  if (!MatVecAdd(l.routed_up, s.moe, s.shared, s.y, c.n_embd, c.n_latent, n,
+                 ex, error))
+    return false;
+  return !m.IsTp() ||
+         m.TpAllReduce(s.y, std::uint64_t{n} * c.n_embd, st, error);
 }
 
 }  // namespace gufo::models::hy4_flash

@@ -31,6 +31,15 @@ struct BlockQ5_0 {
 };
 static_assert(sizeof(BlockQ5_0) == 22, "Q5_0 block layout");
 
+struct BlockIq4Nl {
+  __half d;
+  uint8_t qs[16];
+};
+static_assert(sizeof(BlockIq4Nl) == 18, "IQ4_NL block layout");
+
+__device__ inline constexpr int8_t kValuesIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
 __device__ __forceinline__ uint32_t Q5_0Qh(const BlockQ5_0& blk) {
   return (uint32_t)blk.qh[0] | ((uint32_t)blk.qh[1] << 8) |
          ((uint32_t)blk.qh[2] << 16) | ((uint32_t)blk.qh[3] << 24);
@@ -1831,6 +1840,59 @@ __global__ void EngramRowsQ5_0(const uint8_t* rows, const float* valid,
   }
 }
 
+__global__ void EngramRowsIq4Nl(const uint8_t* rows, const float* valid,
+                                const float* norm_w, float* out, uint32_t cols,
+                                uint32_t d, float eps) {
+  __shared__ float scratch[32];
+  const uint32_t t = blockIdx.y;
+  const uint32_t c = blockIdx.x;
+  const uint32_t nb = d / 32;
+  const BlockIq4Nl* r =
+      reinterpret_cast<const BlockIq4Nl*>(rows) + ((uint64_t)t * cols + c) * nb;
+  float v = 0.0f;
+  float ss = 0.0f;
+  if (threadIdx.x < d) {
+    const BlockIq4Nl& blk = r[threadIdx.x >> 5];
+    const uint32_t j = threadIdx.x & 31u;
+    const uint32_t q4 =
+        j < 16u ? (uint32_t)(blk.qs[j] & 0x0fu) : (uint32_t)(blk.qs[j - 16u] >> 4);
+    v = __half2float(blk.d) * (float)kValuesIq4Nl[q4];
+    ss = v * v;
+  }
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)d + eps);
+  if (threadIdx.x < d) {
+    out[((uint64_t)t * cols + c) * d + threadIdx.x] =
+        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] *
+        valid[(uint64_t)t * cols + c];
+  }
+}
+
+__global__ void EngramRowsQ8_0(const uint8_t* rows, const float* valid,
+                               const float* norm_w, float* out, uint32_t cols,
+                               uint32_t d, float eps) {
+  __shared__ float scratch[32];
+  const uint32_t t = blockIdx.y;
+  const uint32_t c = blockIdx.x;
+  const uint32_t nb = d / 32;
+  const BlockQ8_0* r =
+      reinterpret_cast<const BlockQ8_0*>(rows) + ((uint64_t)t * cols + c) * nb;
+  float v = 0.0f;
+  float ss = 0.0f;
+  if (threadIdx.x < d) {
+    const BlockQ8_0& blk = r[threadIdx.x >> 5];
+    v = __half2float(blk.d) * (float)blk.qs[threadIdx.x & 31u];
+    ss = v * v;
+  }
+  ss = BlockSum(ss, scratch);
+  const float scale = rsqrtf(ss / (float)d + eps);
+  if (threadIdx.x < d) {
+    out[((uint64_t)t * cols + c) * d + threadIdx.x] =
+        v * scale * norm_w[(uint64_t)c * d + threadIdx.x] *
+        valid[(uint64_t)t * cols + c];
+  }
+}
+
 __global__ void EngramRowsF32(const float* rows, const float* valid,
                               const float* norm_w, float* out, uint32_t cols,
                               uint32_t d, float eps) {
@@ -2771,9 +2833,7 @@ __global__ void QuantizeQ8Bf16(const uint16_t* src, BlockQ8_0* dst,
 // column L%16.
 constexpr uint32_t kMlaDk = 576;
 constexpr uint32_t kMlaDv = 512;
-constexpr uint32_t kMlaHeads = 32;  // two groups of 16, one per 4 waves
-constexpr uint32_t kMlaWaves = 8;
-constexpr uint32_t kMlaSplit = 4;  // waves per head group
+constexpr uint32_t kMlaSplit = 4;  // waves per 16-head group
 constexpr uint32_t kMlaTile = 32;
 constexpr uint32_t kMlaKtPitch = kMlaDk + 8;      // halves; 16-byte rows
 constexpr uint32_t kMlaProbPitch = kMlaTile + 8;  // halves
@@ -2812,19 +2872,21 @@ __device__ __forceinline__ int32_t MlaKey(const int32_t* sel_t, int32_t first,
   return k >= lo_t && k <= p ? k : -1;
 }
 
-__global__ void __launch_bounds__(32 * kMlaWaves)
+template <uint32_t kHeads>
+__global__ void __launch_bounds__(32 * (kHeads / 16) * kMlaSplit)
     MlaPrefill(const _Float16* q, const _Float16* keys, uint32_t ring,
                int32_t lo, const int32_t* pos, uint32_t window,
                const int32_t* sel, uint32_t n_sel, const float* sinks,
                float scale, _Float16* out, uint32_t heads) {
+  constexpr uint32_t kWaves = (kHeads / 16) * kMlaSplit;
   __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
-  __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
-  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ __align__(16) _Float16 probs[kHeads * kMlaProbPitch];
+  __shared__ float part[kMlaSplit][kHeads][kMlaTile];
   __shared__ int32_t rows[kMlaTile];
-  __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
+  __shared__ float m_s[kHeads], l_s[kHeads], alpha_s[kHeads];
 
   const uint32_t t = blockIdx.x;
-  const uint32_t h0 = blockIdx.y * kMlaHeads;
+  const uint32_t h0 = blockIdx.y * kHeads;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid % 32;
   const uint32_t wave = tid / 32;
@@ -2854,10 +2916,11 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
     for (uint32_t s = 0; s < kMlaQkSteps; ++s)
       qa[s] = MlaLoad16(qr + s * 16);
   }
-  if (tid < kMlaHeads) {
+  if (tid < kHeads) {
     m_s[tid] = sinks ? sinks[h0 + tid] : -INFINITY;
     l_s[tid] = sinks ? 1.0f : 0.0f;
   }
+  __syncthreads();
   MlaFloat8 acc[kMlaPvTiles] = {};
 
   for (uint32_t j0 = 0; j0 < count; j0 += kMlaTile) {
@@ -2870,8 +2933,8 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
     // Stage the tile: 16-byte groups of the binary16 rows, every load
     // issued before the stores.
     {
-      constexpr uint32_t kThreads = 32 * kMlaWaves;
-      constexpr uint32_t kGroups = kMlaTile * (kMlaDk / 8) / kThreads;  // 9
+      constexpr uint32_t kThreads = 32 * kWaves;
+      constexpr uint32_t kGroups = kMlaTile * (kMlaDk / 8) / kThreads;
       static_assert(kMlaTile * (kMlaDk / 8) % kThreads == 0);
       uint4 v[kGroups];
 #pragma unroll
@@ -2916,7 +2979,7 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
     // Online softmax: eight lanes per head, four keys per lane.
     {
       constexpr uint32_t kLanes = 8, kKeys = kMlaTile / kLanes;
-      static_assert(kMlaHeads * kLanes == 32 * kMlaWaves);
+      static_assert(kHeads * kLanes == 32 * kWaves);
       const uint32_t h = tid / kLanes;
       const uint32_t k0 = tid % kLanes * kKeys;
       const float m_old = m_s[h];
@@ -3055,6 +3118,7 @@ __global__ void __launch_bounds__(512)
     m_s[tid] = sinks ? sinks[h] : -INFINITY;
     l_s[tid] = sinks ? 1.0f : 0.0f;
   }
+  __syncthreads();
   MlaFloat8 acc[kMlaPvTiles] = {};
 
   const int32_t p0 = pos[t0];
@@ -3450,6 +3514,84 @@ __global__ __launch_bounds__(256) void ReadAheadKernel(
   /* Keeps the loads; sink is null. */
   if (acc == 0x9e3779b9u && sink)
     *sink = acc;
+}
+
+constexpr uint64_t kTpArrivedFailed = ~0ULL;
+
+__device__ __forceinline__ uint16_t FloatToBf16Rne(float x) {
+  const uint32_t bits = __float_as_uint(x);
+  if ((bits & 0x7fffffffu) > 0x7f800000u)
+    return 0x7fc0u;
+  return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float Bf16ToFloat(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__global__ void TpStageBf16Kernel(const float* __restrict__ partial,
+                                  uint16_t* __restrict__ send, uint64_t count,
+                                  uint32_t* arrivals, uint64_t* ready,
+                                  const uint64_t* arrived, uint64_t value,
+                                  bool vectorized) {
+  __shared__ bool failed;
+  if (threadIdx.x == 0) {
+    failed = __hip_atomic_load(arrived, __ATOMIC_ACQUIRE,
+                               __HIP_MEMORY_SCOPE_SYSTEM) == kTpArrivedFailed;
+  }
+  __syncthreads();
+  if (failed)
+    return;
+  const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+  const uint64_t first = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint64_t vectors = vectorized ? count / 4 : 0;
+  for (uint64_t i = first; i < vectors; i += stride) {
+    const float4 v = reinterpret_cast<const float4*>(partial)[i];
+    const uint32_t p0 = static_cast<uint32_t>(FloatToBf16Rne(v.x)) |
+                        (static_cast<uint32_t>(FloatToBf16Rne(v.y)) << 16);
+    const uint32_t p1 = static_cast<uint32_t>(FloatToBf16Rne(v.z)) |
+                        (static_cast<uint32_t>(FloatToBf16Rne(v.w)) << 16);
+    reinterpret_cast<uint2*>(send)[i] = make_uint2(p0, p1);
+  }
+  for (uint64_t i = vectors * 4 + first; i < count; i += stride)
+    send[i] = FloatToBf16Rne(partial[i]);
+  __threadfence_system();
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(arrivals, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_SYSTEM) +
+              1u ==
+          gridDim.x) {
+    __hip_atomic_store(arrivals, 0u, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(ready, value, __ATOMIC_RELEASE,
+                       __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ void TpAddPeerBf16Kernel(const uint16_t* __restrict__ peer,
+                                    float* __restrict__ data, uint64_t count,
+                                    bool vectorized) {
+  const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+  const uint64_t first = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const uint64_t vectors = vectorized ? count / 4 : 0;
+  for (uint64_t i = first; i < vectors; i += stride) {
+    const float4 own = reinterpret_cast<const float4*>(data)[i];
+    const uint2 pv = reinterpret_cast<const uint2*>(peer)[i];
+    float4 out;
+    out.x = Bf16ToFloat(FloatToBf16Rne(own.x)) +
+            Bf16ToFloat(static_cast<uint16_t>(pv.x & 0xffffu));
+    out.y = Bf16ToFloat(FloatToBf16Rne(own.y)) +
+            Bf16ToFloat(static_cast<uint16_t>(pv.x >> 16));
+    out.z = Bf16ToFloat(FloatToBf16Rne(own.z)) +
+            Bf16ToFloat(static_cast<uint16_t>(pv.y & 0xffffu));
+    out.w = Bf16ToFloat(FloatToBf16Rne(own.w)) +
+            Bf16ToFloat(static_cast<uint16_t>(pv.y >> 16));
+    reinterpret_cast<float4*>(data)[i] = out;
+  }
+  for (uint64_t i = vectors * 4 + first; i < count; i += stride) {
+    data[i] = Bf16ToFloat(FloatToBf16Rne(data[i])) + Bf16ToFloat(peer[i]);
+  }
 }
 
 }  // namespace
@@ -4118,7 +4260,7 @@ int hy4_add_rms_norm(const float* a, const float* b, const float* weight,
 int hy4_engram_rows(const uint8_t* rows, const float* valid, const float* norm_w, float* out, uint32_t n,
                     uint32_t cols, uint32_t d, float eps, hipStream_t stream) {
   if (n == 0) return 0;
-  if (d > 128) return 1;
+  if (d == 0 || d > 128) return 1;
   EngramRows<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out, cols, d, eps);
   return Status();
 }
@@ -4129,9 +4271,35 @@ int hy4_engram_rows_q5_0(const uint8_t* rows, const float* valid,
                          hipStream_t stream) {
   if (n == 0)
     return 0;
-  if (d > 128 || d % 32 != 0)
+  if (d == 0 || d > 128 || d % 32 != 0)
     return 1;
   EngramRowsQ5_0<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
+                                                    cols, d, eps);
+  return Status();
+}
+
+int hy4_engram_rows_iq4_nl(const uint8_t* rows, const float* valid,
+                           const float* norm_w, float* out, uint32_t n,
+                           uint32_t cols, uint32_t d, float eps,
+                           hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (d == 0 || d > 128 || d % 32 != 0)
+    return 1;
+  EngramRowsIq4Nl<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
+                                                     cols, d, eps);
+  return Status();
+}
+
+int hy4_engram_rows_q8_0(const uint8_t* rows, const float* valid,
+                         const float* norm_w, float* out, uint32_t n,
+                         uint32_t cols, uint32_t d, float eps,
+                         hipStream_t stream) {
+  if (n == 0)
+    return 0;
+  if (d == 0 || d > 128 || d % 32 != 0)
+    return 1;
+  EngramRowsQ8_0<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
                                                     cols, d, eps);
   return Status();
 }
@@ -4142,7 +4310,7 @@ int hy4_engram_rows_f32(const float* rows, const float* valid,
                         hipStream_t stream) {
   if (n == 0)
     return 0;
-  if (d > 128)
+  if (d == 0 || d > 128)
     return 1;
   EngramRowsF32<<<dim3(cols, n), 128, 0, stream>>>(rows, valid, norm_w, out,
                                                    cols, d, eps);
@@ -4350,7 +4518,7 @@ int hy4_mla_prefill(const uint16_t* q, const uint16_t* keys, uint32_t ring,
                     uint32_t dk, uint32_t dv, hipStream_t stream) {
   if (n == 0)
     return 0;
-  if (dk != kMlaDk || dv != kMlaDv || heads == 0 || heads % kMlaHeads != 0 ||
+  if (dk != kMlaDk || dv != kMlaDv || heads == 0 || heads % 16 != 0 ||
       ring == 0)
     return 1;
   const auto* qh = reinterpret_cast<const _Float16*>(q);
@@ -4364,8 +4532,11 @@ int hy4_mla_prefill(const uint16_t* q, const uint16_t* keys, uint32_t ring,
     // so that a token's result does not depend on the pass it is in.
     MlaPrefill64<32><<<dim3((n + 1) / 2, 1), 512, 0, stream>>>(
         qh, kh, ring, lo, pos, window, nullptr, 0, sinks, scale, oh, n);
+  } else if (heads % 32 == 0) {
+    MlaPrefill<32><<<dim3(n, heads / 32), 256, 0, stream>>>(
+        qh, kh, ring, lo, pos, window, sel, n_sel, sinks, scale, oh, heads);
   } else {
-    MlaPrefill<<<dim3(n, heads / kMlaHeads), 32 * kMlaWaves, 0, stream>>>(
+    MlaPrefill<16><<<dim3(n, heads / 16), 128, 0, stream>>>(
         qh, kh, ring, lo, pos, window, sel, n_sel, sinks, scale, oh, heads);
   }
   return Status();
@@ -4504,6 +4675,44 @@ int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
   ReadAheadKernel<<<kReadAheadBlocks, 256, 0, stream>>>(
       static_cast<const uint4*>(a), a_bytes / sizeof(uint4),
       static_cast<const uint4*>(b), b_bytes / sizeof(uint4), nullptr);
+  return Status();
+}
+
+int hy4_tp_stage_bf16(const float* partial, uint16_t* send, uint64_t count,
+                      uint32_t* arrivals, uint64_t* ready,
+                      const uint64_t* arrived, uint64_t value,
+                      hipStream_t stream) {
+  if (!arrivals || !ready || !arrived || (count > 0 && (!partial || !send)))
+    return 1;
+  const bool vectorized =
+      ((reinterpret_cast<uintptr_t>(partial) & 15u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(send) & 7u) == 0);
+  const uint64_t work = vectorized ? (count / 4) : count;
+  const uint64_t threads = work > 0 ? work : 1;
+  uint64_t blocks = (threads + kBlock - 1) / kBlock;
+  if (blocks > 1024)
+    blocks = 1024;
+  TpStageBf16Kernel<<<static_cast<unsigned>(blocks), kBlock, 0, stream>>>(
+      partial, send, count, arrivals, ready, arrived, value, vectorized);
+  return Status();
+}
+
+int hy4_tp_add_peer_bf16(const uint16_t* peer, float* data, uint64_t count,
+                         hipStream_t stream) {
+  if (count == 0)
+    return 0;
+  if (!peer || !data)
+    return 1;
+  const bool vectorized =
+      ((reinterpret_cast<uintptr_t>(data) & 15u) == 0) &&
+      ((reinterpret_cast<uintptr_t>(peer) & 7u) == 0);
+  const uint64_t work = vectorized ? (count / 4) : count;
+  const uint64_t threads = work > 0 ? work : 1;
+  uint64_t blocks = (threads + kBlock - 1) / kBlock;
+  if (blocks > 1024)
+    blocks = 1024;
+  TpAddPeerBf16Kernel<<<static_cast<unsigned>(blocks), kBlock, 0, stream>>>(
+      peer, data, count, vectorized);
   return Status();
 }
 

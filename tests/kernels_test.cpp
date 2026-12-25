@@ -979,6 +979,69 @@ void TestMlaPrefill() {
   Expect(hy4_mla_prefill(dq, dc, ring, 0, dp, 0, nullptr, 0, ds, scale, nullptr,
                          n, 24, dk, dv, nullptr) != 0,
          "mla_prefill rejects 24 heads");
+  {  // TP=2 16-head causal + sparse selection (MlaPrefill<16>).
+    const uint32_t h16 = 16, n_sel = 40;
+    auto q16 = Random(n * h16 * dk, -1, 1);
+    std::vector<uint16_t> q16bits(q16.size());
+    for (std::size_t i = 0; i < q16.size(); ++i) {
+      q16bits[i] = HalfBits(q16[i]);
+      q16[i] = (float)HalfValue(q16bits[i]);
+    }
+    const auto s16 = Random(h16, -1, 1);
+    std::vector<int32_t> sel(n * n_sel, -1);
+    std::vector<std::vector<int32_t>> keys(n);
+    std::uniform_int_distribution<int32_t> any(0, ring - 1);
+    for (uint32_t t = 0; t < n; ++t) {
+      if (pos[t] < (int32_t)n_sel) {
+        for (int32_t k = 0; k <= pos[t]; ++k)
+          keys[t].push_back(k);
+      } else {
+        for (uint32_t i = 0; i < n_sel; ++i) {
+          if (i % 5 == 4)
+            continue;
+          const int32_t k = any(g_rng);
+          sel[t * n_sel + i] = k;
+          if (k <= pos[t])
+            keys[t].push_back(k);
+        }
+      }
+    }
+    auto* out16 = Device(std::vector<uint16_t>(n * h16 * dv));
+    Expect(hy4_mla_prefill(Device(q16bits), dc, ring, 0, dp, 0, Device(sel),
+                           n_sel, Device(s16), scale, out16, n, h16, dk, dv,
+                           nullptr) == 0,
+           "mla_prefill 16h sparse status");
+    const auto bits16 = Host(out16, n * h16 * dv);
+    std::vector<float> got16(bits16.size());
+    for (std::size_t i = 0; i < bits16.size(); ++i)
+      got16[i] = (float)HalfValue(bits16[i]);
+    Near(got16,
+         MlaReference(q16, cache, ring, keys, s16.data(), scale, h16, dk, dv),
+         4e-3, "mla_prefill 16h sparse");
+  }
+  {  // MlaPrefill64<32> steps == 0 edge case (p_max < lo_min, no NaN/LDS race).
+    const std::vector<int32_t> pos0{0, 10};
+    const uint32_t n0 = (uint32_t)pos0.size();
+    auto q0 = Random(n0 * heads * dk, -1, 1);
+    std::vector<uint16_t> q0bits(q0.size());
+    for (std::size_t i = 0; i < q0.size(); ++i) {
+      q0bits[i] = HalfBits(q0[i]);
+      q0[i] = (float)HalfValue(q0bits[i]);
+    }
+    auto* out0 = Device(std::vector<uint16_t>(n0 * heads * dv, 0x7e00u));
+    Expect(hy4_mla_prefill(Device(q0bits), dc, 256, 20, Device(pos0), 64,
+                           nullptr, 0, ds, scale, out0, n0, heads, dk, dv,
+                           nullptr) == 0,
+           "mla_prefill 32h steps=0 status");
+    const auto bits0 = Host(out0, n0 * heads * dv);
+    std::vector<float> got0(bits0.size());
+    for (std::size_t i = 0; i < bits0.size(); ++i)
+      got0[i] = (float)HalfValue(bits0[i]);
+    Near(got0,
+         MlaReference(q0, cache, 256, std::vector<std::vector<int32_t>>(n0),
+                      sinks.data(), scale, heads, dk, dv),
+         1e-4, "mla_prefill 32h steps=0");
+  }
 }
 
 void TestRows() {
@@ -3153,6 +3216,241 @@ void TestDecodeFusions() {
   }
 }
 
+void TestEngramIq4NlAndQ8_0() {
+  static constexpr int8_t kIq4Nl[16] = {
+      -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+  std::uniform_int_distribution<int> byte_dist(0, 255);
+  std::uniform_int_distribution<int> i8_dist(-128, 127);
+
+  // Guard checks for d == 0 / non-multiple-of-32 / d > 128 across all formats.
+  Expect(hy4_engram_rows(nullptr, nullptr, nullptr, nullptr, 1, 1, 0, 1e-6f,
+                         nullptr) != 0,
+         "engram_rows rejects d=0");
+  Expect(hy4_engram_rows_q5_0(nullptr, nullptr, nullptr, nullptr, 1, 1, 0,
+                              1e-6f, nullptr) != 0,
+         "engram_rows_q5_0 rejects d=0");
+  Expect(hy4_engram_rows_f32(nullptr, nullptr, nullptr, nullptr, 1, 1, 0, 1e-6f,
+                             nullptr) != 0,
+         "engram_rows_f32 rejects d=0");
+  for (uint32_t bad_d : {0u, 16u, 48u, 160u}) {
+    Expect(hy4_engram_rows_iq4_nl(nullptr, nullptr, nullptr, nullptr, 1, 1,
+                                  bad_d, 1e-6f, nullptr) != 0,
+           "engram_rows_iq4_nl rejects bad d");
+    Expect(hy4_engram_rows_q8_0(nullptr, nullptr, nullptr, nullptr, 1, 1, bad_d,
+                                1e-6f, nullptr) != 0,
+           "engram_rows_q8_0 rejects bad d");
+  }
+
+  for (uint32_t d : {32u, 64u, 128u}) {
+    const uint32_t n = 5, cols = 6, nblk = d / 32;
+    auto valid = Random(n * cols, 0.2f, 1.0f);
+    valid[0] = 0.0f;  // exercise zero-valid masking
+    valid[n * cols - 1] = 0.0f;
+    const auto norm_w = Random(cols * d, 0.5f, 1.5f);
+
+    // IQ4_NL: 18 B per 32 weights (fp16 d + 16 B qs; low=0..15, high=16..31).
+    {
+      const uint32_t row_bytes = nblk * 18;
+      std::vector<uint8_t> raw(std::size_t{n} * cols * row_bytes);
+      std::vector<double> dec(std::size_t{n} * cols * d);
+      for (uint32_t r = 0; r < n * cols; ++r) {
+        for (uint32_t b = 0; b < nblk; ++b) {
+          uint8_t* dst = raw.data() + std::size_t{r} * row_bytes + b * 18;
+          const uint16_t dbits = HalfBits(Random(1, 0.01f, 0.25f)[0]);
+          std::memcpy(dst, &dbits, 2);
+          const double scale = HalfValue(dbits);
+          for (uint32_t j = 0; j < 16; ++j) {
+            const uint8_t q = static_cast<uint8_t>(byte_dist(g_rng));
+            dst[2 + j] = q;
+            const std::size_t base = std::size_t{r} * d + b * 32;
+            dec[base + j] = scale * kIq4Nl[q & 0x0fu];
+            dec[base + 16 + j] = scale * kIq4Nl[q >> 4];
+          }
+        }
+      }
+      float* out = Device(std::vector<float>(std::size_t{n} * cols * d));
+      Expect(hy4_engram_rows_iq4_nl(Device(raw), Device(valid), Device(norm_w),
+                                    out, n, cols, d, 1e-6f, nullptr) == 0,
+             "engram_rows_iq4_nl status d=" + std::to_string(d));
+      std::vector<double> want(std::size_t{n} * cols * d);
+      for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t c = 0; c < cols; ++c) {
+          const std::size_t off = (std::size_t{t} * cols + c) * d;
+          double ss = 0.0;
+          for (uint32_t i = 0; i < d; ++i)
+            ss += dec[off + i] * dec[off + i];
+          const double s = 1.0 / std::sqrt(ss / d + 1e-6);
+          for (uint32_t i = 0; i < d; ++i)
+            want[off + i] =
+                dec[off + i] * s * norm_w[c * d + i] * valid[t * cols + c];
+        }
+      Near(Host(out, want.size()), want, 2e-5,
+           "engram_rows_iq4_nl d=" + std::to_string(d));
+    }
+
+    // Q8_0: 34 B per 32 weights (fp16 d + 32 int8_t qs).
+    {
+      const uint32_t row_bytes = nblk * 34;
+      std::vector<uint8_t> raw(std::size_t{n} * cols * row_bytes);
+      std::vector<double> dec(std::size_t{n} * cols * d);
+      for (uint32_t r = 0; r < n * cols; ++r) {
+        for (uint32_t b = 0; b < nblk; ++b) {
+          uint8_t* dst = raw.data() + std::size_t{r} * row_bytes + b * 34;
+          const uint16_t dbits = HalfBits(Random(1, 0.01f, 0.25f)[0]);
+          std::memcpy(dst, &dbits, 2);
+          const double scale = HalfValue(dbits);
+          for (uint32_t j = 0; j < 32; ++j) {
+            const int8_t q = (j == 0 && b == 0)
+                                 ? static_cast<int8_t>(-128)
+                                 : (j == 1 && b == 0)
+                                       ? static_cast<int8_t>(127)
+                                       : static_cast<int8_t>(i8_dist(g_rng));
+            dst[2 + j] = static_cast<uint8_t>(q);
+            dec[std::size_t{r} * d + b * 32 + j] = scale * static_cast<double>(q);
+          }
+        }
+      }
+      float* out = Device(std::vector<float>(std::size_t{n} * cols * d));
+      Expect(hy4_engram_rows_q8_0(Device(raw), Device(valid), Device(norm_w),
+                                  out, n, cols, d, 1e-6f, nullptr) == 0,
+             "engram_rows_q8_0 status d=" + std::to_string(d));
+      std::vector<double> want(std::size_t{n} * cols * d);
+      for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t c = 0; c < cols; ++c) {
+          const std::size_t off = (std::size_t{t} * cols + c) * d;
+          double ss = 0.0;
+          for (uint32_t i = 0; i < d; ++i)
+            ss += dec[off + i] * dec[off + i];
+          const double s = 1.0 / std::sqrt(ss / d + 1e-6);
+          for (uint32_t i = 0; i < d; ++i)
+            want[off + i] =
+                dec[off + i] * s * norm_w[c * d + i] * valid[t * cols + c];
+        }
+      Near(Host(out, want.size()), want, 2e-5,
+           "engram_rows_q8_0 d=" + std::to_string(d));
+    }
+  }
+}
+
+void TestTpBf16AllReduce() {
+  const auto host_f32_to_bf16 = [](float v) -> uint16_t {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u)
+      return 0x7fc0u;
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+  };
+  const auto host_bf16_to_f32 = [](uint16_t b) -> float {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+  const auto f32_from_bits = [](uint32_t u) -> float {
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+
+  // Null-pointer and count==0 contracts.
+  Expect(hy4_tp_stage_bf16(nullptr, nullptr, 4, nullptr, nullptr, nullptr, 1,
+                           nullptr) != 0,
+         "tp_stage_bf16 rejects null sync pointers");
+  Expect(hy4_tp_add_peer_bf16(nullptr, nullptr, 0, nullptr) == 0,
+         "tp_add_peer_bf16 accepts count=0");
+  Expect(hy4_tp_add_peer_bf16(nullptr, nullptr, 4, nullptr) != 0,
+         "tp_add_peer_bf16 rejects null data with count>0");
+
+  // Special values: +-0, subnormals, ties-to-even, +-FLT_MAX, +-Inf, NaNs.
+  std::vector<float> edge = {
+      0.0f,
+      -0.0f,
+      f32_from_bits(0x00000001u),  // tiny positive subnormal
+      f32_from_bits(0x80000001u),  // tiny negative subnormal
+      f32_from_bits(0x3f808000u),  // tie to even (down -> 0x3f80)
+      f32_from_bits(0x3f818000u),  // tie to even (up -> 0x3f82)
+      f32_from_bits(0x7f7fffffu),  // +FLT_MAX -> +Inf in BF16
+      f32_from_bits(0xff7fffffu),  // -FLT_MAX -> -Inf in BF16
+      f32_from_bits(0x7f800000u),  // +Inf
+      f32_from_bits(0xff800000u),  // -Inf
+      f32_from_bits(0x7fc01234u),  // +qNaN -> 0x7fc0
+      f32_from_bits(0xff800001u),  // -sNaN -> 0x7fc0
+      1.234567f,
+      -9.876543f,
+      0.5f,
+      -0.5f,
+  };
+  {
+    auto* d_src = Device(edge);
+    auto* d_send = Device(std::vector<uint16_t>(edge.size(), 0));
+    auto* d_arrivals = Device(std::vector<uint32_t>{0u});
+    auto* d_ready = Device(std::vector<uint64_t>{0u});
+    auto* d_arrived = Device(std::vector<uint64_t>{0u});
+    Expect(hy4_tp_stage_bf16(d_src, d_send, edge.size(), d_arrivals, d_ready,
+                             d_arrived, 77u, nullptr) == 0,
+           "tp_stage_bf16 edge status");
+    const auto got_bf16 = Host(d_send, edge.size());
+    for (std::size_t i = 0; i < edge.size(); ++i) {
+      Expect(got_bf16[i] == host_f32_to_bf16(edge[i]),
+             "tp_stage_bf16 edge idx=" + std::to_string(i));
+    }
+    Expect(Host(d_ready, 1)[0] == 77u, "tp_stage_bf16 ready=77");
+    Expect(Host(d_arrivals, 1)[0] == 0u, "tp_stage_bf16 arrivals reset");
+
+    // Abort sentinel (~0ULL) must suppress ready write.
+    auto* d_ready2 = Device(std::vector<uint64_t>{5u});
+    auto* d_aborted = Device(std::vector<uint64_t>{~uint64_t{0}});
+    Expect(hy4_tp_stage_bf16(d_src, d_send, edge.size(), d_arrivals, d_ready2,
+                             d_aborted, 99u, nullptr) == 0,
+           "tp_stage_bf16 abort status");
+    Expect(Host(d_ready2, 1)[0] == 5u, "tp_stage_bf16 abort skips ready");
+  }
+
+  // Rank 0 / Rank 1 bit-exact commutativity for aligned & unaligned + tail sizes.
+  for (uint64_t count : {1ull, 3ull, 4ull, 7ull, 15ull, 257ull, 3072ull, 3073ull}) {
+    for (uint32_t misalign : {0u, 1u}) {
+      const auto a = Random(count + misalign, -4.0f, 4.0f);
+      const auto b = Random(count + misalign, -4.0f, 4.0f);
+      auto* da = Device(a);
+      auto* db = Device(b);
+      auto* dsend_a = Device(std::vector<uint16_t>(count + misalign, 0));
+      auto* dsend_b = Device(std::vector<uint16_t>(count + misalign, 0));
+      auto* d_arrivals = Device(std::vector<uint32_t>{0u});
+      auto* d_ready = Device(std::vector<uint64_t>{0u});
+      auto* d_arrived = Device(std::vector<uint64_t>{0u});
+      Expect(hy4_tp_stage_bf16(da + misalign, dsend_a + misalign, count,
+                               d_arrivals, d_ready, d_arrived, 1u,
+                               nullptr) == 0 &&
+                 hy4_tp_stage_bf16(db + misalign, dsend_b + misalign, count,
+                                   d_arrivals, d_ready, d_arrived, 2u,
+                                   nullptr) == 0,
+             "tp_stage_bf16 commutativity status");
+      Expect(hy4_tp_add_peer_bf16(dsend_b + misalign, da + misalign, count,
+                                  nullptr) == 0 &&
+                 hy4_tp_add_peer_bf16(dsend_a + misalign, db + misalign, count,
+                                      nullptr) == 0,
+             "tp_add_peer_bf16 commutativity status");
+      const auto out_r0 = Host(da + misalign, count);
+      const auto out_r1 = Host(db + misalign, count);
+      int mismatches = 0;
+      for (uint64_t i = 0; i < count; ++i) {
+        uint32_t u0, u1, uw;
+        const float want = host_bf16_to_f32(host_f32_to_bf16(a[i + misalign])) +
+                           host_bf16_to_f32(host_f32_to_bf16(b[i + misalign]));
+        std::memcpy(&u0, &out_r0[i], 4);
+        std::memcpy(&u1, &out_r1[i], 4);
+        std::memcpy(&uw, &want, 4);
+        if (u0 != u1 || u0 != uw)
+          ++mismatches;
+      }
+      Expect(mismatches == 0,
+             "tp_bf16 bit-exact count=" + std::to_string(count) +
+                 " misalign=" + std::to_string(misalign));
+    }
+  }
+}
+
 int main() {
   int devices = 0;
   if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0) {
@@ -3190,6 +3488,8 @@ int main() {
   TestSgemm();
   TestBf16();
   TestMoeShared();
+  TestEngramIq4NlAndQ8_0();
+  TestTpBf16AllReduce();
   // Q5_0 Engram + Q5_0 indexer pair + mixed Q4_K/Q6_K & Q5_K routed experts.
   {
     const uint32_t n = 7, cols = 8, d = 96;
