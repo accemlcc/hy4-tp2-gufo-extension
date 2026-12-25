@@ -1,18 +1,22 @@
-# Hy4 Flash as a Gufo extension: plan
+# Hy4 Flash as a Gufo extension: design
 
-Status: draft, 2026-11-19. Nothing is implemented yet.
+The design decisions and the model facts behind the engine, written as it was
+built from November 19, 2026. The engine is complete: text, DFly2 drafting,
+vision and serving all work. Hy4.1 Flash, EXL3 checkpoints and the later speed
+work came after this document; see the [changelog](../CHANGELOG.md) and
+[EXPERIMENTS.md](EXPERIMENTS.md), which cite its decisions by number. File
+sizes, speeds and memory here are those of the time of writing.
 
 ## Goal
 
-An experimental Gufo source extension that serves Tencent's Hy4 Flash on Strix
-Halo (`gfx1151`). The Q4_K_M trunk stays resident, the Engram tables are read
-from disk, and DFly2 drafts tokens for speculative decoding. Vision is in scope
-but comes after text. The extension borrows DS4.1 code where Hy4 shares its
-design.
+A Gufo source extension that serves Tencent's Hy4 Flash on Strix Halo
+(`gfx1151`). The trunk stays resident, the Engram tables are read from disk,
+and DFly2 drafts tokens for speculative decoding. It borrows DS4.1 code where
+Hy4 shares its design.
 
 ## Model files
 
-In `~/models/hy4-flash/`:
+The files it was built with:
 
 | File | Size | Use |
 | --- | ---: | --- |
@@ -242,7 +246,7 @@ These are judgment calls made without the maintainer; revisit any of them.
     state. Window-row components for the SWA rings would make checkpoints
     smaller and are a later change.
 13. **Default serving context 32,768** when `--context` is absent: the native
-    context would take 7 GiB of latent rows per session.
+    context would take 15 GiB of latent rows and indexer keys per session.
 14. **Tool arguments are typed by the scanner.** Hy4's `<arg_value>` carries no
     type and a registered dialect's scanner gets no schema, so a value that
     parses as non-string JSON is typed and anything else is a string. A

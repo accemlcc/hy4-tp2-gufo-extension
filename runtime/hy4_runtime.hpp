@@ -189,6 +189,13 @@ private:
                                          std::uint32_t max_context);
   bool AllocScratch(std::string* error);
   bool RouterToBf16(std::string* error);
+  // Builds head_ for a BF16 LM head, unless HY4_HEAD_SCREEN=0.
+  bool BuildHeadScreen(std::string* error);
+  // Starts reading the first `limit` bytes of `a`, then of `b`, into the
+  // last-level cache on side_stream_, once stream_ gets here. Only a hint:
+  // stream_ never waits for it, and a failed launch is ignored.
+  void ReadAhead(std::uint64_t limit, const Tensor& a,
+                 const Tensor* b = nullptr) const;
 
   struct Shards;
   std::unique_ptr<Shards> shards_;
@@ -232,6 +239,14 @@ private:
   // Resident decode logits tracking and device sampling scratch.
   std::uint64_t logits_gen_ = 0;
   std::vector<Session*> logits_owners_;
+  // The screened LM head (hy4_head_screen), when `sketch` is set: a decode pass
+  // that leaves its logits on the device then keeps its head inputs in `x` and
+  // their bounds in `scratch`, and computes full logits only when asked for.
+  struct HeadScreen {
+    void* sketch = nullptr;
+    void* scratch = nullptr;
+    float* x = nullptr;  // [kVecMax][n_embd]
+  } head_;
   float* argmax_work_ = nullptr;
   std::int32_t* argmax_dev_ = nullptr;
   std::int32_t* argmax_host_ = nullptr;  // pinned
@@ -281,11 +296,14 @@ public:
   /// is degenerate, in which case the caller falls back to host logits.
   [[nodiscard]] bool DeviceSample(std::uint32_t row, const std::uint32_t* mask,
                                   std::uint32_t mask_words, float temperature,
-                                  double u, std::int32_t* token) const;
-  [[nodiscard]] bool DeviceSampleLast(const std::uint32_t* mask,
-                                      std::uint32_t mask_words,
-                                      float temperature, double u,
-                                      std::int32_t* token) const;
+                                  double u, std::int32_t* token,
+                                  std::int32_t top_k = 0, float top_p = 1.0f,
+                                  float min_p = 0.0f,
+                                  std::int32_t min_keep = 1) const;
+  [[nodiscard]] bool DeviceSampleLast(
+      const std::uint32_t* mask, std::uint32_t mask_words, float temperature,
+      double u, std::int32_t* token, std::int32_t top_k = 0, float top_p = 1.0f,
+      float min_p = 0.0f, std::int32_t min_keep = 1) const;
   /// Step for prompt tokens (Evaluate's `prompt`).
   [[nodiscard]] bool Prompt(std::span<const std::int32_t> tokens,
                             std::string* error) {

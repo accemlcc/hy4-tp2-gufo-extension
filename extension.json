@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "name": "hy4flash",
-  "version": "0.5.0",
-  "api_version": ">= 0.3.43",
+  "version": "0.6.0",
+  "api_version": ">= 0.3.93",
   "entry": "hy4flash_register",
   "registration_target": "gufo_hy4flash",
   "depends": [],
@@ -19,7 +19,8 @@
         "safetensors:HYV4FlashForConditionalGeneration"
       ],
       "model_ids": [
-        "Hy4 Flash"
+        "Hy4 Flash",
+        "Hy4.1 Flash"
       ],
       "speculative": [
         "dfly"
@@ -43,7 +44,7 @@
       "providers": [
         "hy4flash"
       ],
-      "help": "DFly2 drafter: its safetensors file or checkpoint directory"
+      "help": "DFly2 or DFly2.1 drafter: its safetensors file or checkpoint directory"
     },
     {
       "name": "--dfly-draft-tokens",

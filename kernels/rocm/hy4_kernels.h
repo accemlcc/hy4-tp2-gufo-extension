@@ -277,7 +277,8 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
 
 /* DFly2 block MLA attention: n queries q [n][heads][dk] attend to every valid
  * indexed binary16 cache row sel[j] (0 <= sel[j] <= limit, row sel[j] % ring)
- * for j < sel_count and to all n FP32 block latent rows kva [n][dk], with
+ * for j < sel_count and, for query t, to rows 0..t of the FP32 block latent
+ * rows kva [n][dk] (kva NULL: to none), with
  * learnable sinks [heads]. Same dk = 576, dv = 512, heads % 4 == 0 contract
  * as hy4_mla_attention; `work` holds hy4_dfly_attention_work(n, heads) floats.
  */
@@ -580,6 +581,44 @@ int hy4_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
                             uint32_t n_experts, int32_t* rows, int32_t* bounds,
                             int32_t* tiles, uint32_t max_tiles,
                             hipStream_t stream);
+/* A screened LM head over a BF16 matrix [rows][HY4_HEAD_SCREEN_COLS] (rows a
+ * multiple of 64): the largest logit, or a sample, of a row of logits without
+ * reading most of the head. hy4_head_sketch writes hy4_head_sketch_bytes and
+ * synchronizes; it fails for weights that are not finite or reach 256.
+ * hy4_head_screen bounds every logit of n inputs x [n][cols] in `scratch`
+ * (hy4_head_screen_scratch_bytes). hy4_head_select then writes, for inputs
+ * first .. first + n - 1 of the same x, the row in out[0 .. n - 1] with the
+ * largest finite logit hy4_gemv_float gives (the lowest on ties), or with
+ * temperature > 0 the row with the largest logit + temperature * Gumbel noise:
+ * a draw from softmax(logits / temperature), fixed by `seed`. `mask`
+ * (nullable) admits rows as in hy4_sample_row; -1 when no row qualifies. */
+#define HY4_HEAD_SCREEN_COLS 3072
+#define HY4_HEAD_SCREEN_TOKENS 16
+#define HY4_HEAD_SCREEN_MAX_ROWS 262144
+uint64_t hy4_head_sketch_bytes(uint32_t rows);
+uint64_t hy4_head_screen_scratch_bytes(uint32_t rows);
+int hy4_head_sketch(const uint16_t* w, uint32_t rows, void* sketch,
+                    hipStream_t stream);
+int hy4_head_screen(const void* sketch, uint32_t rows, const float* x,
+                    uint32_t n, void* scratch, hipStream_t stream);
+int hy4_head_select(const uint16_t* w, uint32_t rows, const float* x,
+                    uint32_t first, uint32_t n, const uint32_t* mask,
+                    float temperature, uint64_t seed, void* scratch,
+                    int32_t* out, hipStream_t stream);
+/* Filtered draw from screened input `row_idx` using uniform `u` in [0, 1).
+ * Supports top_k (1..256, with optional top_p and min_p) and min_p alone
+ * (top_k == 0, top_p >= 1, min_keep <= 1). Writes the chosen row to `*out`,
+ * or -1 when no row qualifies or too many rows survive the bound. */
+int hy4_head_sample_filtered(const uint16_t* w, uint32_t rows, const float* x,
+                             uint32_t row_idx, const uint32_t* mask,
+                             float temperature, int32_t top_k, float top_p,
+                             float min_p, int32_t min_keep, double u,
+                             void* scratch, int32_t* out, hipStream_t stream);
+/* Reads `a_bytes` at a, then `b_bytes` at b (16-byte aligned; b may be NULL
+ * with 0 bytes) and discards them, so that they are in the last-level cache
+ * when a later kernel needs them. */
+int hy4_read_ahead(const void* a, uint64_t a_bytes, const void* b,
+                   uint64_t b_bytes, hipStream_t stream);
 
 #ifdef __cplusplus
 }

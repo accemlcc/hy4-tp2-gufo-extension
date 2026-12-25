@@ -10,9 +10,86 @@
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace gufo::models::hy4_flash::lookup {
+
+/// Text that tools show with line numbers (`cat -n`, read tools) and that an
+/// answer copies without them (adapted from Gufo #2140). A numbered line is
+/// optional blanks, a line number, and a separator: a tab, `→`, or `:`/`|`
+/// with one optional space. Runs of at least kMinNumberedLines lines numbered
+/// n, n + 1, ... form a block; each block's text, without the numbers, is one
+/// entry.
+inline constexpr std::size_t kMinNumberedLines = 3;
+
+namespace detail {
+
+struct NumberedLine {
+  bool numbered{false};
+  std::uint64_t number{0};
+  std::size_t text{0};  ///< offset of the line's text after its separator
+};
+
+inline NumberedLine ParseNumberedLine(std::string_view line) {
+  std::size_t i = 0;
+  while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+    ++i;
+  const std::size_t digits = i;
+  std::uint64_t number = 0;
+  while (i < line.size() && i - digits < 9 && line[i] >= '0' && line[i] <= '9')
+    number = 10 * number + static_cast<std::uint64_t>(line[i++] - '0');
+  if (i == digits || i == line.size())
+    return {};
+  if (line[i] == '\t')
+    return {true, number, i + 1};
+  if (line.substr(i, 3) == "\xE2\x86\x92")  // →
+    return {true, number, i + 3};
+  if (line[i] == ':' || line[i] == '|') {
+    ++i;
+    if (i < line.size() && line[i] == ' ')
+      ++i;
+    return {true, number, i};
+  }
+  return {};
+}
+
+}  // namespace detail
+
+/// The numbered blocks of `text`, without their line numbers.
+inline std::vector<std::string> StripNumberedLines(std::string_view text) {
+  std::vector<std::string> blocks;
+  std::string block;
+  std::size_t lines = 0;
+  std::uint64_t next = 0;
+  const auto finish = [&] {
+    if (lines >= kMinNumberedLines)
+      blocks.push_back(std::move(block));
+    block.clear();
+    lines = 0;
+  };
+  std::size_t start = 0;
+  while (start <= text.size()) {
+    std::size_t end = text.find('\n', start);
+    if (end == std::string_view::npos)
+      end = text.size();
+    const auto line = text.substr(start, end - start);
+    const auto parsed = detail::ParseNumberedLine(line);
+    if (!parsed.numbered || (lines != 0 && parsed.number != next))
+      finish();
+    if (parsed.numbered) {
+      if (lines != 0)
+        block += '\n';
+      block += line.substr(parsed.text);
+      ++lines;
+      next = parsed.number + 1;
+    }
+    start = end + 1;
+  }
+  finish();
+  return blocks;
+}
 
 /// Prompt lookup: proposals copied from the session's own committed tokens.
 /// The drafter's context (committed tokens plus the cycle's chain so far)
@@ -183,6 +260,31 @@ public:
                            AcceptSource accept_source,
                            bool require_resume = false,
                            std::size_t* agreed = nullptr) const {
+    return FindIn(committed, committed, tail, minimum, accept_source,
+                  require_resume, agreed);
+  }
+
+  /// Find with the indexed tokens in `source` instead of the context's own
+  /// committed history: a view of the context, such as its numbered lines
+  /// without their numbers (StripNumberedLines).
+  [[nodiscard]] Match FindIn(std::span<const TokenId> source,
+                             std::span<const TokenId> committed,
+                             std::span<const TokenId> tail,
+                             std::size_t minimum = kMinMatch,
+                             bool require_resume = false,
+                             std::size_t* agreed = nullptr) const {
+    return FindIn(
+        source, committed, tail, minimum, [](std::size_t) { return true; },
+        require_resume, agreed);
+  }
+
+  template<std::predicate<std::size_t> AcceptSource>
+  [[nodiscard]] Match FindIn(std::span<const TokenId> source,
+                             std::span<const TokenId> committed,
+                             std::span<const TokenId> tail, std::size_t minimum,
+                             AcceptSource accept_source,
+                             bool require_resume = false,
+                             std::size_t* agreed = nullptr) const {
     const std::size_t context = committed.size() + tail.size();
     const std::size_t available =
         request_start_ == kNoResume
@@ -205,11 +307,11 @@ public:
     std::size_t candidate_count = 0;
     std::uint32_t end = head_.Find(Key(std::span<const TokenId>(key_tokens)));
     for (std::size_t n = 0; n < kMaxCandidates && end != kNone; ++n) {
-      // An occurrence ending at `end` proposes committed[end...]. The key
+      // An occurrence ending at `end` proposes source[end...]. The key
       // itself matched; extend backwards against the context.
       std::size_t length = kKeyTokens;
       while (length < max_match && end > length &&
-             committed[end - length - 1] == at(context - length - 1)) {
+             source[end - length - 1] == at(context - length - 1)) {
         ++length;
       }
       const bool resumes = resume_ != kNoResume &&
@@ -239,7 +341,7 @@ public:
         }
         std::size_t k = 0;
         while (k < same && other.start + k < prev_.size() &&
-               committed[other.start + k] == committed[best.start + k]) {
+               source[other.start + k] == source[best.start + k]) {
           ++k;
         }
         same = k;

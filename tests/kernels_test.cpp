@@ -2540,7 +2540,7 @@ void TestDflyAttention() {
         rows.push_back(kr);
         mx = std::max(mx, sc.back());
       }
-      for (uint32_t j = 0; j < n; ++j) {
+      for (uint32_t j = 0; j <= t; ++j) {
         const float* kr = &kva[j * dk];
         double d = 0;
         for (uint32_t i = 0; i < dk; ++i)
@@ -2793,6 +2793,207 @@ void TestSampleAndArgmaxBatch() {
   Expect(res.degenerate == 1, "sample_row empty mask degenerate");
 }
 
+// Row i's noise of a draw, as the head screen's kernels compute it.
+double HeadGumbel(uint64_t seed, uint32_t i) {
+  uint64_t h = seed + (uint64_t{i} + 1) * 0x9E3779B97F4A7C15ull;
+  h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ull;
+  h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
+  h ^= h >> 31;
+  const double v = (static_cast<double>(h >> 32) + 0.5) * 0x1p-32;
+  return -std::log(-std::log1p(-v));
+}
+
+void TestHeadScreen() {
+  constexpr uint32_t rows = 8192, k = HY4_HEAD_SCREEN_COLS, n = 11;
+  std::mt19937 rng(17);
+  std::normal_distribution<float> gauss;
+  // Rows of different sizes with a part along the inputs, so that logits
+  // spread as a real head's do.
+  std::vector<float> x(n * k), dir(k);
+  for (float& v : dir)
+    v = gauss(rng);
+  for (uint32_t t = 0; t < n; ++t)
+    for (uint32_t j = 0; j < k; ++j)
+      x[t * k + j] = 0.5f * dir[j] + gauss(rng) * (j % 97 == 0 ? 8.0f : 1.0f);
+  std::vector<uint16_t> w(std::size_t{rows} * k);
+  for (uint32_t r = 0; r < rows; ++r) {
+    const float size = 0.02f + 0.03f * static_cast<float>(r % 7) / 7.0f;
+    const float along = 0.004f * gauss(rng);
+    for (uint32_t j = 0; j < k; ++j) {
+      const float v = size * gauss(rng) + along * dir[j];
+      uint32_t bits;
+      std::memcpy(&bits, &v, 4);
+      w[std::size_t{r} * k + j] = static_cast<uint16_t>(bits >> 16);
+    }
+  }
+  // Equal rows tie: the lower one wins.
+  std::copy_n(w.begin() + 5000 * k, k, w.begin() + 77 * k);
+
+  uint16_t* dw = Device(w);
+  float* dx = Device(x);
+  float* dy = Device(std::vector<float>(n * rows));
+  Expect(hy4_gemv_float(HY4_TYPE_BF16, dw, dx, dy, rows, k, n, nullptr) == 0,
+         "head screen full head");
+  const auto y = Host(dy, n * rows);
+  void* sketch = Device(std::vector<uint8_t>(hy4_head_sketch_bytes(rows)));
+  void* scratch =
+      Device(std::vector<uint8_t>(hy4_head_screen_scratch_bytes(rows)));
+  int32_t* dout = Device(std::vector<int32_t>(n, -9));
+  Expect(hy4_head_sketch(dw, rows, sketch, nullptr) == 0, "head sketch");
+  Expect(hy4_head_screen(sketch, rows, dx, n, scratch, nullptr) == 0,
+         "head screen status");
+
+  std::vector<uint32_t> mask(rows / 32);
+  for (uint32_t& v : mask)
+    v = rng() & rng() & rng();
+  uint32_t* dmask = Device(mask);
+  for (const bool masked : {false, true}) {
+    for (const float temp : {0.0f, 0.3f, 0.9f, 2.0f}) {
+      for (uint64_t draw = 0; draw < (temp > 0.0f ? 20 : 1); ++draw) {
+        const uint64_t seed = 0x3fe5a5a5deadbeefull + draw * 0x10001ull;
+        Expect(hy4_head_select(dw, rows, dx, 0, n, masked ? dmask : nullptr,
+                               temp, seed, scratch, dout, nullptr) == 0,
+               "head select status");
+        const auto got = Host(dout, n);
+        for (uint32_t t = 0; t < n; ++t) {
+          int32_t ref = -1;
+          double best = 0.0;
+          for (uint32_t i = 0; i < rows; ++i) {
+            if (masked && !((mask[i / 32] >> (i % 32)) & 1u))
+              continue;
+            const double v = y[t * rows + i] +
+                             (temp > 0.0f ? temp * HeadGumbel(seed, i) : 0.0);
+            if (ref < 0 || v > best) {
+              best = v;
+              ref = static_cast<int32_t>(i);
+            }
+          }
+          Expect(got[t] == ref,
+                 masked ? "head select masked row" : "head select row");
+        }
+      }
+    }
+  }
+
+  // One input of the batch, and its draws against softmax over four rows.
+  const uint32_t t = 9, four[] = {12, 77, 4000, 8191};
+  std::vector<uint32_t> few(rows / 32, 0);
+  double weight[4], total = 0.0, top = -INFINITY;
+  for (uint32_t i : four) {
+    few[i / 32] |= 1u << (i % 32);
+    top = std::max<double>(top, y[t * rows + i]);
+  }
+  const float temp = 3.0f;
+  for (int j = 0; j < 4; ++j)
+    total += weight[j] = std::exp((y[t * rows + four[j]] - top) / temp);
+  uint32_t* dfew = Device(few);
+  constexpr int kDraws = 4000;
+  int count[4] = {};
+  std::uniform_real_distribution<double> uniform;
+  for (int d = 0; d < kDraws; ++d) {
+    const double u = uniform(rng);
+    uint64_t seed;
+    std::memcpy(&seed, &u, 8);
+    (void)hy4_head_select(dw, rows, dx, t, 1, dfew, temp, seed, scratch, dout,
+                          nullptr);
+    const int32_t got = Host(dout, 1)[0];
+    for (int j = 0; j < 4; ++j)
+      count[j] += got == static_cast<int32_t>(four[j]);
+  }
+  Expect(count[0] + count[1] + count[2] + count[3] == kDraws,
+         "head select stays in the mask");
+  for (int j = 0; j < 4; ++j) {
+    const double p = weight[j] / total;
+    Expect(std::fabs(count[j] - p * kDraws) <
+               5.0 * std::sqrt(p * (1 - p) * kDraws) + 1.0,
+           "head select frequencies");
+  }
+
+  uint32_t* dnone = Device(std::vector<uint32_t>(rows / 32, 0));
+  Expect(hy4_head_select(dw, rows, dx, 0, 1, dnone, 0.9f, 1, scratch, dout,
+                         nullptr) == 0 &&
+             Host(dout, 1)[0] == -1,
+         "head select empty mask");
+
+  // Filtered sampling (top_k, top_k+top_p, min_p, combined) against exact ref.
+  auto ref_filtered = [&](uint32_t row_t, bool masked, float temperature,
+                          int32_t top_k, float top_p, float min_p, double u) {
+    std::vector<std::pair<double, int32_t>> cand;
+    for (uint32_t i = 0; i < rows; ++i) {
+      if (masked && !((mask[i / 32] >> (i % 32)) & 1u))
+        continue;
+      cand.push_back({y[row_t * rows + i], static_cast<int32_t>(i)});
+    }
+    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    if (top_k > 0 && static_cast<size_t>(top_k) < cand.size())
+      cand.resize(static_cast<size_t>(top_k));
+    const double mx = cand[0].first;
+    const double inv_t = 1.0 / temperature;
+    if (top_p < 1.0f && cand.size() > 1) {
+      double sum = 0.0;
+      for (const auto& c : cand)
+        sum += std::exp((c.first - mx) * inv_t);
+      double cum = 0.0;
+      size_t keep = 0;
+      while (keep < cand.size()) {
+        cum += std::exp((cand[keep].first - mx) * inv_t);
+        ++keep;
+        if (cum >= top_p * sum)
+          break;
+      }
+      cand.resize(keep);
+    }
+    if (min_p > 0.0f && cand.size() > 1) {
+      const double thr = temperature * std::log(static_cast<double>(min_p));
+      size_t keep = 0;
+      while (keep < cand.size() && cand[keep].first - mx >= thr)
+        ++keep;
+      cand.resize(std::max<size_t>(1, keep));
+    }
+    double total = 0.0;
+    for (const auto& c : cand)
+      total += std::exp((c.first - mx) * inv_t);
+    double acc = 0.0;
+    for (const auto& c : cand) {
+      acc += std::exp((c.first - mx) * inv_t);
+      if (acc >= u * total)
+        return c.second;
+    }
+    return cand.back().second;
+  };
+  struct FilterCase {
+    int32_t top_k;
+    float top_p;
+    float min_p;
+  };
+  const FilterCase fcases[] = {
+      {40, 1.0f, 0.0f},
+      {40, 0.9f, 0.0f},
+      {0, 1.0f, 0.05f},
+      {64, 0.95f, 0.05f},
+  };
+  for (const auto& fc : fcases) {
+    for (const bool masked : {false, true}) {
+      for (const double u : {0.0, 0.13, 0.47, 0.89, 0.999}) {
+        Expect(hy4_head_sample_filtered(
+                   dw, rows, dx, 3, masked ? dmask : nullptr, 0.9f, fc.top_k,
+                   fc.top_p, fc.min_p, 1, u, scratch, dout, nullptr) == 0,
+               "head sample filtered status");
+        const int32_t got = Host(dout, 1)[0];
+        const int32_t want =
+            ref_filtered(3, masked, 0.9f, fc.top_k, fc.top_p, fc.min_p, u);
+        Expect(got == want, "head sample filtered exact match");
+      }
+    }
+  }
+
+  w[123] = 0x7f80;  // infinity
+  Expect(hy4_head_sketch(Device(w), rows, sketch, nullptr) != 0,
+         "head sketch refuses infinite weights");
+}
+
 void TestDecodeFusions() {
   // 1. hy4_rms_norm_add == hy4_rms_norm + hy4_add
   const uint32_t rows = 5, dim = 256;
@@ -2971,6 +3172,7 @@ int main() {
   TestRows();
   TestArgmax();
   TestSampleAndArgmaxBatch();
+  TestHeadScreen();
   TestDecodeFusions();
   TestQuantizeHalf();
   TestQuantizeBf16();

@@ -193,7 +193,8 @@ std::string_view ReasoningEffortName(const ReasoningOptions& reasoning) {
 std::string RenderChat(const ext::ChatRequest& request,
                        std::vector<std::size_t>* image_offsets,
                        std::vector<ContentSpan>* content_spans,
-                       std::size_t* stable_prefix_bytes) {
+                       std::size_t* stable_prefix_bytes,
+                       std::size_t* shared_prefix_bytes) {
   const auto& messages = request.messages;
   const std::string marker = image_offsets ? ImageMarker(request)
                                            : std::string(T::kImageStart) +
@@ -231,12 +232,17 @@ std::string RenderChat(const ext::ChatRequest& request,
     Mode();
     w.Markup(T::kEnd);
   }
+  // The end of the leading system turns. They hold no images, so removing the
+  // image markers below does not move it.
+  std::size_t shared = w.str().size();
+  bool leading = leading_system;
 
   // Tool-call ids of the last assistant turn, to order the responses after it.
   std::vector<std::string> call_ids;
   for (std::size_t i = 0; i < messages.size(); ++i) {
     const ChatMessage& m = messages[i];
     if (m.role == ChatRole::kTool) {
+      leading = false;
       // Consecutive tool messages form one turn.
       std::size_t end = i;
       while (end < messages.size() && messages[end].role == ChatRole::kTool) ++end;
@@ -287,7 +293,13 @@ std::string RenderChat(const ext::ChatRequest& request,
         Content(w, m, marker);
       }
       w.Markup(T::kEnd);
-    } else if (m.role == ChatRole::kAssistant) {
+      if (leading)
+        shared = w.str().size();
+      call_ids.clear();
+      continue;
+    }
+    leading = false;
+    if (m.role == ChatRole::kAssistant) {
       TurnStart(w, "assistant");
       w.Markup(T::kThinkOpen);
       if (!no_think &&
@@ -380,6 +392,8 @@ std::string RenderChat(const ext::ChatRequest& request,
                     [](const ContentSpan& span) { return span.size == 0; });
     }
   }
+  if (shared_prefix_bytes)
+    *shared_prefix_bytes = shared;
   if (stable_prefix_bytes)
     *stable_prefix_bytes = stable_bytes;
   return std::move(out);

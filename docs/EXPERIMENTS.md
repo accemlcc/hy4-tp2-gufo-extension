@@ -85,6 +85,24 @@ noted. Design decisions are numbered in [PLAN.md](PLAN.md).
 | E77 | Prefill FP16 activation pipeline (`hy4_swiglu_half`, `hy4_sum_slots_half`) and `hy4_add_rms_norm` | retained |
 | E78 | `DraftBatch` active-row compaction and dynamic multi-session verify-row budget | retained |
 | E79 | Slot-aware DFly2 stopping and adaptive cooldown | retained |
+| E80 | A checkpoint after the system prompt for new conversations | retained |
+| E81 | Drafting the tokens a tool call's grammar forces | retained |
+| E82 | Hy4.1 Flash with DFly2.1, and causal attention in every drafter's block | retained |
+| E83 | Prefill tails of 33 to 64 tokens on the wide kernel | retained |
+| E84 | Gufo's higher prefill attention occupancy and routed-expert LDS layout | rejected |
+| E85 | Chained decode launches | rejected |
+| E86 | Reading weights ahead in one-token passes | retained |
+| E87 | A screened LM head for greedy and sampled decoding | retained |
+| E88 | Screened LM head for `top_k`, `top_k + top_p`, and `min_p` | retained |
+| E89 | `GemvQ8_0Rows` token-count specialization and streaming unpack | rejected |
+| E90 | Fused BF16 router GEMV and register-resident `Route` | rejected |
+| E91 | Single-pass fused hyper-connection boundary in prefill | rejected |
+| E92 | INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill | rejected |
+| E93 | Bucket-order routed MoE intermediate with coalesced 16-byte stores | rejected |
+| E94 | XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` | rejected |
+| E95 | Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` | retained |
+| E96 | `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs | rejected |
+| E97 | Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) | rejected |
 
 ## E1: DFly2 at fixed draft lengths (2026-11-19)
 
@@ -1749,3 +1767,461 @@ Single-user (`ns=1`, 192 tokens, `min_accept = 0.45` vs `min_accept_first = 0.30
 All replies stay bit-identical to plain AR (`--passcheck 8`, `--batchcheck 6`
 and `--kl-decode` unchanged). Retained.
 
+## E80: A checkpoint after the system prompt for new conversations (2026-12-24)
+
+Adapted from Gufo #1672: the renderer reports where the system prompt ends, and
+prefill keeps a checkpoint there, so a new conversation with the same system
+prompt and tools reuses it. Time to first token on `sc_4.00bpw`: second
+conversation 1.585 → 0.511 s; from the third on about 0.5 s before and after.
+Retained.
+
+## E81: Drafting the tokens a tool call's grammar forces (2026-12-24)
+
+Adapted from Gufo #2263. Gufo's `TokenizeForcedPrefix` never yields tokens that
+mix letters with JSON punctuation such as `:`, so Hy4's tags
+(`<arg_key:opensource>`) came out split and the model rejected all 106
+proposals traced; tool calls ran 7 to 38% slower. The forced text is now split
+again with Hy4's tokenizer, and the drafter continues from it as a known prefix.
+
+Greedy tool calls on `sc_4.00bpw` with `DFly2-B6`, decode tok/s, identical
+replies (one run per request after the change):
+
+| request | before | forced tokens | with E82's causal block |
+| --- | ---: | ---: | ---: |
+| one event | 29.9 | 41.5 | 47.1 |
+| three events | 28.1 | 42.8 | 45.9 |
+| write a file | 35.5 | 40.1 | 41.9 |
+| shell command | 25.0 | 36.1 | 36.5 |
+
+Retained.
+
+## E82: Hy4.1 Flash with DFly2.1 (2026-12-24)
+
+Hy4.1 Flash keeps the architecture, tensor names and shapes, so the text model
+and vision tower needed no change. Its DFly2.1 drafter does: slot k predicts
+token k + 1 after the anchor, the hidden-state fusion enters slots 0 to 2
+through their own gates, and a low-rank correction with a scale per slot
+adjusts the logits and feeds the confidence head.
+
+vLLM and AngelSpec's plugin run the block's attention causally for DFly2.0 too.
+All drafters now do, and a pass computes only the slots it needs. Six prompts
+on `sc_4.00bpw`, drafts accepted per round: `DFly2-B6` 1.753 → 1.782,
+`tencent-dfly2` 1.418 → 1.574; speed changed within noise.
+
+AngelSlim Hy4.1 `Q4_K_M`, one greedy run per request, decode tok/s. All replies
+(text and tool calls) are the same with and without the drafter:
+
+| request | no drafter | DFly2.1 |
+| --- | ---: | ---: |
+| tool call: one event | 32.3 | 65.3 |
+| tool call: three events | 32.2 | 63.1 |
+| tool call: write a file | 20.5 | 36.6 |
+| tool call: shell command | 42.9 | 57.1 |
+| B-tree explanation | 19.6 | 25.5 |
+| Python LRU cache | 19.6 | 39.1 |
+| Italian story | 19.6 | 20.2 |
+| thinking | 22.1 | 37.9 |
+
+Without a drafter, forced tokens and prompt lookup still draft, hence more than
+19.6. At the default sampling (temperature 0.9, two seeds) DFly2.1 gives 48.5
+tok/s on the tool calls and 25.9 on the three writing prompts. Retained.
+
+## E83: Prefill tails of 33 to 64 tokens on the wide kernel (2026-12-24)
+
+E69's narrow kernel with four token tiles spills registers and lost to the
+128-token kernel it replaced. `hy4_dense_bench`, all shapes, at 40 and 64
+tokens: Q4_K 3.05 / 3.57 → 0.83 / 0.98 ms, Q6_K 3.73 / 4.18 → 1.07 / 1.22 ms,
+Q8_0 3.68 / 4.13 → 1.22 / 1.32 ms, outputs bit-identical. Up to 32 tokens the
+two-tile kernel stays: it is faster on Q6_K and Q8_0, slightly slower on Q4_K.
+Retained.
+
+## E84: Gufo's prefill attention occupancy and routed-expert layout (2026-12-24)
+
+- **Occupancy (#2126):** the 64-query kernel on sliding-window layers went from
+  11.8 to about 14.1 ms: it needs eight waves to fit two blocks, and then
+  spills 57 to 66 registers. Indexer layers did not change. Rejected.
+- **LDS layout (#2138):** bit-identical, and no gain on Hy4.1 `Q4_K_M` prompts
+  (six per size and build, alternating servers): 804 → 801 tok/s at about 1,670
+  tokens, 918 → 925 at about 6,640, where one slow request in the first server
+  makes the difference. Rejected.
+
+## E85: Chained decode launches (2026-12-24)
+
+From Gufo #2137: the attention gate with `wo`, and the shared expert's SwiGLU
+with its down projection, each in one launch for one-token passes.
+Bit-identical (`--passcheck 4`). Alternated token by token on Hy4.1 `Q4_K_M`,
+150 tokens each, median: 50.51 ms without, 50.40 the first pair, 50.55 the
+second, 50.42 both. Rejected.
+
+## E86: Reading weights ahead in one-token passes (2026-12-24)
+
+From Gufo #2366 (`Prefetch`). The routed experts read at 218 to 224 of the 245
+GB/s ceiling, but take only about a quarter of a token (E58, E60); around the
+attention, the router and the layer boundary memory has bandwidth left. A small
+kernel on the side stream now reads weights there that a later kernel needs:
+16 MiB of the attention gate during the attention, 8 MiB each of the shared
+expert's gate and up after it, the latent projection (up to 6 MiB) during
+routing, and 8 MiB each of the next layer's `wq_a` and `wq_b` after the experts.
+
+Variants alternated token by token in one `hy4_eval_probe` run, about 100
+tokens each on Hy4.1 `Q4_K_M`, median ms per token: off 52.11; three spots
+without the router 51.28; all four 50.99 with four workgroups, 50.65 with
+three, 51.41 with two and 52.14 with six. Two gain less and six nothing.
+
+The retained version, on and off for 200 tokens each:
+
+| model | context | off | on |
+| --- | ---: | ---: | ---: |
+| Hy4.1 `Q4_K_M` | 400 | 54.69 | 52.86 |
+| Hy4.1 `Q4_K_M` | 6,000 | 53.20 | 51.51 |
+| Hy4 EXL3 `sc_4.00bpw` | 400 | 47.43 | 46.81 |
+| Hy4 EXL3 `sc_4.00bpw` | 6,000 | 48.74 | 47.83 |
+
+Through `gufo serve`, Hy4.1 without a drafter went from 19.6 to 20.0 tok/s on
+the three writing prompts; with DFly2.1 only the Italian story moved (20.2 →
+20.5). All replies are identical.
+
+Passes of two tokens gained about 1% and passes of four and eight nothing
+beyond noise, so only one-token passes read ahead. DeepSeek V4.1 decoded 5 to
+6% slower with its version. Retained.
+
+## E87: A screened LM head (2026-12-24)
+
+Adapted from Gufo #2366. A BF16 head of 742 MB takes 3.07 ms for one token and
+3.21 ms for eight. A two-bit sketch of it (108 MB) bounds every logit from
+above in 0.48 and 0.59 ms, and only rows whose bound reaches the best exact
+score are computed from the head, with the full head's arithmetic. The bound
+fails for a row with a probability of at most 2^-50 (`hy4_head_screen.hip.cpp`).
+
+Gufo screens greedy requests and sampled ones that a small top-k or a min-p cuts
+short. Hy4's defaults (temperature 0.9, no top-k, top-p 1) can draw any row, so
+a draw here takes the largest logit plus Gumbel noise times the temperature,
+which has the softmax's distribution and can be screened too. On 64 positions of
+a 1,949-token text the screen left a median of 10 rows greedy and 11 at
+temperature 0.9, at most 501 (simulated with Gufo's bound).
+
+Seeds stay repeatable but give other replies than before. `HY4_HEAD_SCREEN=0`
+restores the full head, its seeded replies and 116 MB. Log probabilities,
+penalties, top-k, top-p and min-p compute the full logits when they are read.
+
+Hy4.1 `Q4_K_M` through `gufo serve`, decode tok/s, screen off and on:
+
+| request | no drafter | DFly2.1 |
+| --- | ---: | ---: |
+| tool call: one event | 32.9 → 34.5 | 65.3 → 66.7 |
+| tool call: three events | 32.7 → 34.2 | 63.1 → 64.4 |
+| tool call: write a file | 21.0 → 22.1 | 36.6 → 37.3 |
+| tool call: shell command | 43.6 → 45.6 | 57.2 → 58.3 |
+| B-tree explanation | 19.7 → 21.1 | 25.5 → 26.1 |
+| Python LRU cache | 20.1 → 21.1 | 39.0 → 40.0 |
+| Italian story | 20.0 → 21.1 | 20.5 → 21.4 |
+| thinking | 22.7 → 23.9 | 37.9 → 38.8 |
+
+Greedy replies are identical. At the default sampling, requests whose replies
+stayed the same gained 2 to 3%. F16 heads (Xylolabs) are not screened, and EXL3
+heads cannot be: their rows do not decode one by one. Retained.
+
+## E88: Screened LM head for `top_k`, `top_k + top_p`, and `min_p` (2026-12-24)
+
+`TryDeviceSample` previously fell back to `EnsureLogits` (full 742 MB BF16 head
+plus host download) whenever `top_k > 0`, `top_p < 1`, or `min_p > 0`. Added
+`hy4_head_sample_filtered` (`hy4_head_screen.hip.cpp`), which nominates exact
+logits from the 128 shards to bound the `top_k`-th logit (for `top_k <= 256`,
+with optional `top_p` and `min_p`) or `max + T * ln(min_p)` (for `min_p` alone),
+rescores only rows whose sketch bound reaches that cutoff (up to 4,096
+candidates, falling back to host logits if exceeded), and runs Gufo's
+`top_k -> top_p -> min_p` filter and uniform draw on device. Verified exact
+against a double-precision reference in `TestHeadScreen` (40 masked and unmasked
+cases).
+
+ABBA on Hy4.1 `Q4_K_M` (`B-tree` prompt, 128 tokens, `temperature=0.9`,
+`seed=42`, decode tok/s):
+
+| case | mode | A1 | A2 | A avg | B1 | B2 | B avg | delta |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `top_k=40` | no drafter | 19.68 | 19.67 | 19.67 | 20.18 | 20.18 | 20.18 | +2.57% |
+| `top_k=40, top_p=0.95` | no drafter | 19.71 | 19.70 | 19.70 | 20.23 | 20.21 | 20.22 | +2.61% |
+| `min_p=0.05` | no drafter | 19.65 | 19.63 | 19.64 | 20.91 | 20.94 | 20.92 | +6.54% |
+| `top_k=40` | DFly2.1 | 22.28 | 22.28 | 22.28 | 22.59 | 22.59 | 22.59 | +1.41% |
+
+`top_k=40` replies are bit-identical to host sampling; `min_p=0.05` draws from
+the same exact distribution in sorted-logit order (repeatable per seed).
+Retained.
+
+## E89: `GemvQ8_0Rows` token-count specialization and streaming unpack (2026-12-24)
+
+`GemvQ8_0Rows` (`wk_b` and `wv_b`, 2.90 ms/tok across 84 calls/tok) kept
+`float acc[8]` and `float q[32]` in VGPRs even for one-token decode.
+Specializing `GemvQ8_0Rows<kTokCap>` for `nt = 1, 2..4, 5..8` and unpacking
+four int8 weights at a time directly into FMA stayed bit-identical in
+`hy4flash.kernels`, but measured flat in ABBA on Hy4.1 `Q4_K_M`
+(`hy4_eval_probe`, 100 decode tokens after 512-token prompt):
+A1 5.061 s / A2 5.068 s (avg 5.0645 s, 19.75 tok/s) vs B1 5.064 s / B2 5.062 s
+(avg 5.0630 s, 19.75 tok/s, +0.03%). Rejected.
+
+## E90: Fused BF16 router GEMV and register-resident `Route` (2026-12-24)
+
+Replaced the 41 per-layer `GemvBf16Split` + `Route` pairs (`0.65 + 0.50 ms/tok`
+plus 41 launch gaps) with a single `hy4_route_bf16` launch using a last-block
+atomic finish and register-resident warp-shuffle top-k (`RouteFastBlock`).
+Verified bit-identical to `hy4_gemv_float(BF16)` + `hy4_route` in
+`hy4flash.kernels`. Measured flat in ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`,
+100 decode tokens after 512-token prompt): A1 5.061 s / A2 5.062 s (avg
+5.0615 s, 19.76 tok/s) vs B1 5.062 s / B2 5.060 s (avg 5.0610 s, 19.76 tok/s,
++0.01%); `ReadAhead(routed_down)` already overlaps `Route`'s window on
+`side_stream_`. Rejected.
+
+## E91: Single-pass fused hyper-connection boundary in prefill (2026-12-24)
+
+Fused `HcMixTokens` and `HcApplyNormFast` into one block-per-token kernel
+(`HcBoundaryFused<4, 12>`) that updates `h` in registers (`hv[4][12]`),
+accumulates the `fn` mix projections, and applies the pre-weights and RMSNorm
+without re-reading `h` from DRAM. ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`,
+warm 2,048-token prefill): A1 2.221 s (922.2 tok/s) / A2 2.228 s (919.3 tok/s,
+avg 2.2245 s) vs B1 2.269 s (902.6 tok/s) / B2 2.272 s (901.2 tok/s, avg
+2.2705 s, -2.0% slower). Holding 48 stream floats in registers and reading
+384 KiB of `fn` per token instead of amortizing `fn` across 8 tokens
+(`HcMixTokens<8>`) cost more than the saved `h` re-read, and also changed
+the FP32 reduction order. Rejected.
+
+## E92: INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) for `Q8_0` dense prefill (2026-12-24)
+
+Replaced `dense_f16_kernel<Q8>` on full 128-token tiles with
+`dense_i8_q8_kernel`, quantizing each 32-element activation block to int8 in
+LDS and feeding Q8_0 int8 weights directly into
+`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` with per-block `dw * dx` FP32
+accumulation. ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm 2,048-token
+prefill): A1 2.221 s (921.9 tok/s) / A2 2.229 s (918.8 tok/s, avg 2.2250 s) vs
+B1 4.767 s (429.6 tok/s) / B2 4.769 s (429.4 tok/s, avg 4.7680 s, 2.14x
+slower). Holding both `int8_v iacc[8]` and `float8 acc[8]` alongside two
+`Q8Lane` structs spilled VGPRs heavily, and 8-bit activation quantization
+added ~3.5e-3 error in `hy4flash.kernels`. Rejected.
+
+## E93: Bucket-order routed MoE intermediate with coalesced 16-byte stores (2026-12-24)
+
+In prefill `routed_f16_kernel`, writing gate/up SwiGLU outputs in contiguous
+bucket order (`begin + local_row`) via LDS staging and coalesced 16-byte stores
+(with `down` reading bucket order directly via `x_div = 0`) kept `Q4_K` at 168
+VGPRs and `Q6_K` at 192 VGPRs with 0 spills and passed `hy4flash.kernels`, but
+gained less than 1% in ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
+- `pp2048`: A1 2.224 s / A2 2.227 s (avg 2.2255 s, 920.15 tok/s) vs
+  B1 2.218 s / B2 2.220 s (avg 2.2190 s, 923.00 tok/s, +0.31%)
+- `pp4096`: A1 4.303 s / A2 4.306 s (avg 4.3045 s, 951.65 tok/s) vs
+  B1 4.300 s / B2 4.296 s (avg 4.2980 s, 952.95 tok/s, +0.14%)
+
+The two extra barriers per half-tile offset most of the coalesced store gain
+while the K-loop's LDS bank conflicts and >32 KiB LDS occupancy cliff remained
+the dominant cost. Rejected.
+
+## E94: XOR-swizzled 32 KiB LDS and direct `ds_load_b128` in `KLoop` (2026-12-24)
+
+Replaced `kPitch = 72` (`36.9 KiB` LDS) in `hy4_f16_mm.hip.cpp` with
+`kPitch = 64` (`32.0 KiB` LDS) using `chunk ^ (row & 7)` XOR swizzling:
+- Variant A (also replacing `permlanex16` in `frag(t)` with two direct
+  `ds_load_b128` loads): pushed `dense_f16_kernel<Q8>` from 188 to 196 VGPRs
+  (`W/EU = 8 -> 7`), regressing warm `pp2048` by -1.59% (A1 2.219 s / A2 2.225 s,
+  avg 2.2220 s vs B1 2.258 s / B2 2.257 s, avg 2.2575 s; bit-exact).
+- Variant B (keeping `other_half` in `frag(t)`): kept `dense_f16_kernel<Q8>` at
+  192 VGPRs (`W/EU = 8`), but pushed `routed_f16_kernel<Q6K>` from 191 to 196
+  VGPRs (`W/EU = 8 -> 7`), regressing warm `pp2048` by -0.43% (A1 2.221 s /
+  A2 2.227 s, avg 2.2240 s vs B1 2.233 s / B2 2.235 s, avg 2.2340 s;
+  bit-exact).
+
+With 16 waves/block (`4 waves/SIMD`), VGPRs already cap occupancy at 2
+blocks/WGP (73.8 KiB <= 128 KiB WGP LDS), so dropping LDS from 36.9 to 32.0 KiB
+cannot add a 3rd block/WGP while the swizzle address math pushed Q6K over the
+192-VGPR cliff. Rejected.
+
+## E95: Register-weight `Q8_0` F16 WMMA (`regw_q8_kernel`) for `K <= 3072` (2026-12-24)
+
+Adapted Gufo `qwen4exp`'s `RegWGemmKernel` (`#2426`) to `Q8_0` dense FP16
+prefill projections (`hy4_f16_mm.hip.cpp`): 256 threads (8 waves, 256 rows/block,
+`amdgpu_waves_per_eu(6)` -> 3 blocks/WGP) where half-waves decode distinct
+weight rows (32 rows/wave), each weight fragment feeds two WMMAs (`own` and
+`SwapHalves`) per conflict-free XOR-swizzled activation load from 32 KiB LDS
+(zero `permlanex16` on activations), and `NA = 8 / 4 / 2` specializations keep
+every pass width chunk-invariant (`--chunkcheck 399`: `113/113` same top,
+`max |dlogit| 0.0000`, `mean KL 0.000000`; `VGPR = 219 / 149 / 110`, 0 spills).
+
+ABBA on Hy4.1 `Q4_K_M` (`hy4_eval_probe`, warm passes):
+- `K <= 3072` (`pp2048`): A1 2.221 s / A2 2.224 s (avg 2.2225 s, 921.45 tok/s)
+  vs B1 2.190 s / B2 2.188 s (avg 2.1890 s, 935.45 tok/s, **+1.52%**, -33.5 ms)
+- `K <= 3072` (`pp4096`): A1 4.301 s / A2 4.305 s (avg 4.3030 s, 951.90 tok/s)
+  vs B1 4.235 s / B2 4.240 s (avg 4.2375 s, 966.60 tok/s, **+1.54%**, -65.5 ms)
+- Extending to `K = 8192 / 16384` (`attn_output`) slowed `pp2048` back to
+  2.2020 s (+1.02%) due to 4.45 MiB per-block weight row span TLB pressure, so
+  `regw_q8_kernel` is gated to `K <= 3072`. Retained.
+
+## E96: `MlaPrefill64<32>` sparse dispatch and `MlaAbsorb` unioned LDS / `<=192` VGPRs (2026-12-24)
+
+Tested two MLA prefill changes on top of E95 (`hy4_kernels.hip.cpp`):
+- Enabling `MlaPrefill64<32>` on unselected sparse layers (`window == 0`) broke
+  chunk invariance at odd split positions (`--chunkcheck 399`: `max |dlogit|
+  1.9846`) because pairing two causal tokens introduces zero-probability WMMA
+  columns that flush signed zeros differently depending on token parity.
+- Isolating `MlaAbsorb` (unioned `xs`/`os` LDS `50.7 -> 33.8 KiB`, `wd` loaded
+  from L1, packed 8-byte rope stores, `amdgpu_waves_per_eu(8)` -> `232 -> 184`
+  VGPRs, 0 spills, bit-exact) measured -0.30% in ABBA on warm `pp2048`
+  (A1 2.189 s / A2 2.192 s, avg 2.1905 s vs B1 2.198 s / B2 2.196 s, avg
+  2.1970 s): `MlaAbsorb` is bound by its ~5.4 GB output write traffic, so
+  doubling WGP occupancy increased write contention and loop-body `wd` loads.
+Rejected.
+
+## E97: Two-term BF16 WMMA router (`SgemmNtBf16Wmma`) (2026-12-24)
+
+Replaced `SgemmNt<uint16_t>` with a two-term BF16 WMMA kernel
+(`x = bf16(x_hi) + bf16(x_lo)`, separate `acc_hi`/`acc_lo` FP32 accumulators,
+`VGPR = 98`, `W/EU = 12`, `15 KiB` LDS, 0 spills). ABBA on warm `pp2048`
+(`Hy4.1-flash-Q4_K_M`, on top of E95): A1 2.190 s / A2 2.195 s (avg 2.1925 s,
+934.20 tok/s) vs B1 2.175 s / B2 2.172 s (avg 2.1735 s, 942.25 tok/s, +0.86%,
+-19 ms). Because `overlap_shared` already hides ~40 ms of the 60.5 ms routers
+behind the shared expert on `side_stream`, the exposed saving was under 1%
+while breaking `sgemm_nt_bf16 == sgemm_nt` bit-identity in `hy4flash.kernels`.
+Rejected.
+
+## E98: Split-K GEMV `S=1` zero-sync fast path and reduced slice counts (2026-12-24)
+
+Added a direct-write `S = 1` fast path to `split_gemv_kernel` (`hy4_gemv.hip.cpp`,
+bypassing `scratch.part`, `__threadfence()`, and `atomicAdd`, `VGPR = 50..56`,
+0 spills, `W/EU = 16`, `--passcheck 8` exact `0.0000`, `--batchcheck 10` 0/50
+diffs). Tested two slice policies on `Hy4.1-flash-Q4_K_M` + `DFly2.1`:
+- v1 (`m >= 3072 && k <= 3072 -> S = 1`, `m >= 3072 -> S = 2`, `k % 1024 != 0 ->
+  S = 2`, else `4`): AR `n = 1` decode regressed -3.22% in ABBA (A 5.0635 s /
+  19.75 tok/s -> B 5.2310 s / 19.12 tok/s) because `m = 3072` dropped from 768
+  blocks to 96-192 blocks across 40 CUs.
+- v2 (restricting `S = 1` to `m >= 8192 && k <= 3072` while keeping `S = 8` on
+  `m = 3072`): warm AR `n = 1` decode still slowed -1.18% (5.064 s -> 5.124 s),
+  and DFly2.1 ABBA (`gufo serve`) regressed on every prompt (`tool_three_events`
+  52.82 -> 52.42 tok/s, -0.75%; `prose_code` 31.86 -> 29.79 tok/s, -6.52%;
+  `btree_code` 30.82 -> 29.97 tok/s, -2.76%; aggregate 36.77 -> 35.52 tok/s,
+  -3.39%), with `draft_ms` increasing 6.65 -> 6.96 ms (+4.7%) and `verify_ms`
+  78.3 -> 78.9 ms. `scratch.part` fits in the 32 MiB MALL/L2, whereas cutting
+  grid size 8x (4096 -> 512 blocks) reduced memory-level parallelism.
+Rejected.
+
+## E99: Task-major `GemvQ8_0Rows` with scalar activation loads and prefetch (2026-12-24)
+
+Replaced the lane-major dynamic-LDS `GemvQ8_0Rows` and `GemvQ8_0PairRows`
+(`wk_b`, `wv_b`, DFly `lc_out` in `hy4_kernels.hip.cpp`) with a unified
+task-major `GemvQ8_0RowsBody<kWaves, kCols>` (`kWaves` in `{4, 6, 8}` matching
+`k / 32`, eliminating 25% idle lanes on `wk_b` `k = 192`, `kCols` in
+`{1, 2, 4, 8}`). Wave `w` processes blocks `w, w + kWaves, ...` across 32
+rows (lane = row) so activations are uniform across the wave (scalar loads,
+zero dynamic LDS staging), weights use packed 4-byte-aligned 128-bit loads
+with one-step prefetch, and 4-weight on-the-fly unpacking drops registers from
+`96` to `27 / 32 / 39 / 52` VGPRs (`W/EU = 16`, 0 spills). `hy4flash.kernels`
+passes bit-exact and `--passcheck 8` is exact (`32/32`, `max |dlogit| 0.0000`,
+`mean KL 0.00000`).
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E95 baseline):
+- AR `n = 1` decode (`hy4_eval_probe`, 100 tok): A 5.0620 s (19.76 tok/s) ->
+  B 5.0530 s (19.79 tok/s, +0.18%, bit-exact)
+- DFly2.1 (`gufo serve`): `tool_three_events` 52.96 -> 53.55 tok/s (**+1.11%**,
+  identical), `prose_code` 30.31 -> 30.33 tok/s (+0.04%, identical),
+  `btree_code` 30.28 -> 30.64 tok/s (**+1.18%**), aggregate 35.96 -> 36.26
+  tok/s (+0.82%); `hy4_dfly_profile` (320 rounds): `draft_ms` 6.66 -> 6.52 ms
+  (**-2.2%**), `verify_ms` 78.30 -> 77.03 ms (**-1.62%**, -1.27 ms/step).
+Retained.
+
+## E100: LDS-staged cooperative KV loads in `MlaDecode` and `DflyAttnDecode` (2026-12-24)
+
+Cooperatively staged each 32-key FP16 KV chunk once into 36 KiB static LDS
+(16-byte coalesced `uint4` loads across 8 warps) in both `MlaDecode`
+(`VGPR = 91`, `W/EU = 16`, 0 spills) and multi-token `DflyAttnDecode<2, true>`
+(sharing staged KV across up to 8 block slots with `kHpw = 2`, dropping
+`VGPR = 240 -> 134`, `W/EU = 5 -> 10`, 0 spills). Passed `hy4flash.kernels`
+and `--passcheck 8` bit-exact (`0.0000` across all 42 layers).
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E99):
+- AR `n = 1` decode (`ctx=512`): A 5.0540 s (19.79 tok/s) -> B 5.0525 s
+  (19.80 tok/s, +0.05%, bit-exact)
+- AR `n = 1` decode (`ctx=4096`): A 5.1600 s (19.38 tok/s) -> B 5.2050 s
+  (19.21 tok/s, **-0.85%**, bit-exact)
+- DFly2.1 (`gufo serve`, all 4 prompts identical): `tool_three_events` 53.49 ->
+  52.62 tok/s (-1.63%), `prose_code` 30.29 -> 30.18 tok/s (-0.37%),
+  `btree_code` 30.61 -> 30.44 tok/s (-0.53%), `deep_ctx_code` (~3,200 tok)
+  28.27 -> 27.50 tok/s (**-2.72%**), aggregate 34.27 -> 33.85 tok/s (-1.25%);
+  `draft_ms` 6.62 -> 6.73 ms, `verify_ms` 75.36 -> 76.26 ms.
+
+On `gfx1151`, 36 KiB LDS + two `__syncthreads()` per 32-key chunk capped
+occupancy and serialized warps while the existing 0-LDS kernels already hit
+L1/L2/MALL on repeated KV rows with `kAttnUnroll = 4` latency hiding. Rejected.
+
+## E101: Batched DFly2.1 LM head prefix across block slots (2026-12-24)
+
+In DFly2.1 (`from_anchor_ && !has_ac_`), the LM head reads each slot's own
+hidden `b.xn[k - 1]` (independent of previous drafted tokens) while only the
+rank-128 logit correction (`lc_out_`, 8.9 MB) depends on `prev`. Previously
+`Drafter::DraftBatch` (`runtime/hy4_dfly.cpp`) re-read the 113.25 MiB Q4_K
+`head_` prefix (`65536 x 3072`) serially once per drafted slot (~3-7x per
+round). For single-session drafting, the first slot that passes confidence now
+projects all remaining slots `k - 1 .. counts[0] - 1` through `head_` in one
+batched `MatVec` into the existing `b.prefix` buffer (zero extra VRAM,
+bit-exact via `split_gemv_kernel`), and later slots add only `lc_out_ * b.low`.
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (`gufo serve`, against E99; all 4
+prompts bit-identical with identical draft/accept counts `3.065104 / 1.984375`
+and `2.906250 / 1.832589`):
+- `tool_three_events`: 53.46 -> 54.82 tok/s (**+2.54%**)
+- `prose_code`: 30.28 -> 30.53 tok/s (**+0.84%**)
+- `btree_code`: 30.59 -> 30.88 tok/s (**+0.96%**)
+- `deep_ctx_code` (~3,200 tok): 28.26 -> 28.51 tok/s (**+0.90%**)
+- Aggregate: 34.26 -> 34.67 tok/s (**+1.21%**)
+- `hy4_dfly_profile`: `draft_ms` 6.59 -> 5.49 ms (**-16.6%**, -1.09 ms/round at
+  384 rounds; 6.62 -> 5.61 ms, **-15.3%** at 448 rounds).
+Retained.
+
+## E102: Quantize DFly2.1 `linear_gate` and `o_proj` to `Q4_K` (2026-12-24)
+
+DFly2.1's five attention layers kept `q_a`, `q_b`, `kv_a`, `linear_gate`, and
+`o_proj` in `Q8_0` (338 MB total, 76% of which is `linear_gate` + `o_proj` at
+258 MB) while FFN, fusion, correction, and `AttentiveCorrection` already used
+`Q4_K` (`runtime/hy4_dfly.cpp`).
+- v1 (all 5 attention matrices to `Q4_K`, -159 MiB VRAM): `draft_ms` dropped
+  5.48 -> 4.79 ms (-12.3%), but quantizing the softmax-sensitive `q_a`/`q_b`/
+  `kv_a` bottlenecks dipped acceptance -0.5% (`1.9844 -> 1.9740`, `1.8326 ->
+  1.8237`), leaving aggregate decode nearly flat (+0.19%, 34.67 -> 34.73 tok/s).
+- v2 (keep `q_a`/`q_b`/`kv_a` in `Q8_0`, quantize only `linear_gate` and
+  `o_proj` to `Q4_K`, **-121 MiB VRAM**, 258 -> 137 MB): acceptance matched
+  baseline to 6 decimal places (`1.984375` at 384 rounds, `1.832589` at 448
+  rounds), all 4 prompts stayed bit-identical, `draft_ms` dropped 5.48 ->
+  4.93 ms (**-10.1%**, -0.55 ms/round; 5.60 -> 5.06 ms at 448 rounds), and
+  ABBA decode improved on `tool_three_events` (54.82 -> 55.11 tok/s, +0.52%),
+  `btree_code` (30.89 -> 31.20 tok/s, +1.03%), `prose_code` (30.54 -> 30.52),
+  `deep_ctx_code` (28.52 -> 28.51), aggregate 34.68 -> 34.83 tok/s (+0.43%).
+Retained v2.
+
+## E103: `ScreenKernel` `kWaveRows = 8 -> 4` VGPR reduction (2026-12-24)
+
+Halved `ScreenKernel`'s rows per wave (`kWaveRows = 8 -> 4`, `kBlockRows = 64
+-> 32`, `hy4_head_screen.hip.cpp`) to drop register pressure from `256` VGPRs
+(`W/EU = 5`) to `143` (`<1>`, `<4>`, `W/EU = 10`) and `159` (`<8>`, `W/EU = 9`)
+with 0 spills. Passed `hy4flash.kernels` and produced bit-identical outputs.
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (against E102):
+- AR `n = 1` decode: A 5.0630 s (19.76 tok/s) -> B 5.0635 s (19.75 tok/s,
+  -0.03%, bit-exact)
+- DFly2.1 (`gufo serve`): `tool_three_events` 55.02 -> 55.12 tok/s (+0.18%,
+  A2 was 55.10), `prose_code` 30.52 -> 30.53 (+0.05%), `btree_code` 31.21 ->
+  31.21 (+0.01%), aggregate 36.88 -> 36.90 tok/s (+0.06%).
+
+Because `ScreenKernel` is already at ~90% of DRAM bandwidth roof (0.49 ms vs
+0.45 ms floor for 108 MB), doubling occupancy yielded noise-level change.
+Rejected.
+
+## E104: Line-number-stripped prompt lookup for numbered tool outputs (2026-12-24)
+
+Adapted Gufo `#2140`'s `StripNumberedLines` and `PromptLookup::FindIn` into
+`prompt_lookup.hpp` and `runner.cpp`: incrementally scans the prompt prefix for
+runs of >= 3 consecutively numbered lines (`\t`, `→`, `:`, `|`, as from
+`cat -n` or file-read tools), tokenizes the stripped blocks with `-1`
+sentinels into a secondary `PromptLookup` view, and falls back to it when raw
+history lookup misses.
+
+ABBA on `Hy4.1-flash-Q4_K_M` + `DFly2.1` (`gufo serve`, against E102; all 3
+prompts bit-identical):
+- `numbered_edit` (512 tok editing a numbered Python file): A 48.86 tok/s
+  (10.458 s; 2 copy rounds, 9/30 copied tokens accepted) -> B 51.24 tok/s
+  (9.973 s; 14 copy rounds, 151/192 copied tokens accepted, **+4.87%**)
+- `tool_three_events` (non-numbered): 55.13 -> 55.13 tok/s (**0.00%**)
+- `prose_code` (non-numbered): 30.53 -> 30.53 tok/s (**0.00%**)
+Retained.

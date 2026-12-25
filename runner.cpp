@@ -149,7 +149,30 @@ private:
 // inside one, so a restore continues from text.
 class ImageContext final : public TextPromptContext {
 public:
-  std::shared_ptr<const ImagePrompt> prompt;
+  explicit ImageContext(std::shared_ptr<const ImagePrompt> images)
+      : prompt(std::move(images)) {
+    // Images extend the cache identity at their first row; a prefix ending
+    // at or before an image holds only the earlier images.
+    cache_identity = prompt->cache_identity;
+    for (const auto& image : prompt->images) {
+      const auto identity = prompt->IdentityForPrefix(image.span.first);
+      cache_prefixes.push_back(
+          {image.span.first, {identity.begin(), identity.end()}});
+    }
+  }
+  const std::shared_ptr<const ImagePrompt> prompt;
+  // The prompt's images moved to another tokenization of its text: the cache
+  // rewrites a replayed answer to the tokens the model generated for it.
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override {
+    const std::vector<std::int32_t> rewritten(tokens.begin(), tokens.end());
+    auto moved = Realign(*prompt, rewritten, common, seam, aligned_seam);
+    if (!moved)
+      return nullptr;
+    return std::make_shared<ImageContext>(
+        std::make_shared<const ImagePrompt>(std::move(*moved)));
+  }
   [[nodiscard]] std::size_t PrefillStop(std::size_t position,
                                         bool up) const override {
     for (const auto& image : prompt->images) {
@@ -200,6 +223,7 @@ public:
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
     lookup_.Clear();
+    ClearLineView();
     ResetDflyTracker();
   }
 
@@ -217,6 +241,26 @@ public:
   }
   /// Prompt lookup over the session's committed tokens.
   [[nodiscard]] lookup::PromptLookup<std::int32_t>& lookup() { return lookup_; }
+  /// Prompt lookup over line-number-stripped prompt blocks
+  /// (StripNumberedLines).
+  [[nodiscard]] lookup::PromptLookup<std::int32_t>& view_lookup() {
+    return view_lookup_;
+  }
+  [[nodiscard]] std::vector<std::int32_t>& view_tokens() {
+    return view_tokens_;
+  }
+  [[nodiscard]] std::size_t& view_scanned() { return view_scanned_; }
+  [[nodiscard]] std::int32_t& view_last() { return view_last_; }
+  void ClearLineView() noexcept {
+    view_lookup_.Clear();
+    view_tokens_.clear();
+    view_scanned_ = 0;
+    view_last_ = -1;
+  }
+  void BeginLookupRequest() noexcept {
+    lookup_.BeginRequest();
+    view_lookup_.BeginRequest();
+  }
   bool ShouldSkipDfly(bool adaptive_enabled) noexcept {
     if (!adaptive_enabled || dfly_cooldown_ == 0)
       return false;
@@ -256,6 +300,10 @@ public:
 private:
   std::shared_ptr<ImageSource> images_;
   lookup::PromptLookup<std::int32_t> lookup_;
+  lookup::PromptLookup<std::int32_t> view_lookup_;
+  std::vector<std::int32_t> view_tokens_;
+  std::size_t view_scanned_{0};
+  std::int32_t view_last_{-1};
   float dfly_ewma_acc_{1.0f};
   std::uint32_t dfly_rounds_{0};
   std::uint32_t dfly_cooldown_{0};
@@ -453,34 +501,30 @@ public:
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(const ChatRequest& request) const override {
     if (HasImages(request)) {
-      // Images extend the cache identity at their first row; a prefix ending
-      // at or before an image holds only the earlier images.
       auto prompt = PrepareImages(request);
-      auto context = std::make_shared<ImageContext>();
-      context->cache_identity = prompt->cache_identity;
-      for (const auto& image : prompt->images) {
-        const auto identity = prompt->IdentityForPrefix(image.span.first);
-        context->cache_prefixes.push_back(
-            {image.span.first, {identity.begin(), identity.end()}});
-      }
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
-      context->prompt = std::move(prompt);
-      prepared.context = std::move(context);
+      prepared.shared_prefix_tokens = prompt->shared_prefix_tokens;
+      prepared.context = std::make_shared<ImageContext>(std::move(prompt));
       return prepared;
     }
     // One tokenization: the stable frontier (what a following user turn
-    // keeps) follows a special token, so its tokens are the prompt's less
-    // those of the text after it.
+    // keeps) and the end of the leading system turns (what a new conversation
+    // repeats) follow a special token, so their tokens are the prompt's less
+    // those of the text after them.
     std::vector<ContentSpan> spans;
     std::size_t stable = 0;
-    const std::string rendered = RenderChat(request, nullptr, &spans, &stable);
+    std::size_t shared = 0;
+    const std::string rendered =
+        RenderChat(request, nullptr, &spans, &stable, &shared);
     auto tokens = RunnerTokens(tokenizer_->EncodeWithSpecials(rendered, spans));
     if (tokens.empty())
       return std::nullopt;
     TextPreparedPrompt prepared{std::move(tokens), nullptr};
     prepared.cache_prefix_tokens = tokenizer_->TokensBefore(
         rendered, stable, prepared.tokens.size(), spans);
+    prepared.shared_prefix_tokens = tokenizer_->TokensBefore(
+        rendered, shared, prepared.tokens.size(), spans);
     return prepared;
   }
 
@@ -519,7 +563,7 @@ public:
       throw std::logic_error("Hy4 reused prefix does not match checkpoint");
     }
     auto& hy4 = RequireState(state);
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
   }
 
@@ -573,7 +617,7 @@ public:
     const std::size_t consumed =
         StepTokens(hy4, prompt, offset, max_input_tokens);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
     const PrefillYieldScope yields(hy4.session(), state);
@@ -620,7 +664,7 @@ public:
       rows.push_back(static_cast<std::uint32_t>(b - offset - 1));
     std::vector<std::vector<float>> logits;
     const auto tokens = EngineTokens(prompt.subspan(offset, *end - offset));
-    hy4.lookup().BeginRequest();
+    hy4.BeginLookupRequest();
     hy4.ResetDflyTracker();
     std::string error;
     const PrefillYieldScope yields(hy4.session(), state);
@@ -743,10 +787,18 @@ public:
         }
       } else {
         // No verify rows left to draft into: these plans make no DFly2
-        // attempt, so they must not count as a rejected round.
+        // attempt, so they must not count as a rejected round. Keep any
+        // grammar-forced proposals in `tokens`; empty plans become plain steps.
         const auto now = std::chrono::steady_clock::now();
         for (DecodePlan* plan : drafting) {
-          plan->draft_count = 0;
+          if (plan->draft_count != 0) {
+            plan->draft_count = 0;
+            if (plan->proposals.empty())
+              plan->plain = true;
+            else
+              plan->tokens.insert(plan->tokens.end(), plan->proposals.begin(),
+                                  plan->proposals.end());
+          }
           plan->t0 = now;
           plan->t1 = now;
         }
@@ -830,16 +882,20 @@ private:
     std::vector<std::int32_t> tokens;
     std::vector<std::int32_t> proposals;
     lookup::PromptLookup<std::int32_t>::Match copy{};
+    bool copy_from_view = false;
     bool sampled = false;  // the anchor was drawn
     std::uint32_t draft_count = 0;  // DFly2 drafts to ask for (DraftPlans)
     bool plain = false;    // the anchor alone: a one-token step
     std::size_t width = 1;
+    // The proposals are tokens the grammar forces; DFly2 may add to them.
+    bool forced = false;
     std::chrono::steady_clock::time_point t0, t1, t2;
   };
 
-  // Sample the anchor from the frontier and propose tokens after it: a
-  // prompt-lookup copy of the session's own tokens when the context repeats
-  // them, else DFly2's drafts; without either the step is a plain one.
+  // Sample the anchor from the frontier and propose tokens after it: those the
+  // request's grammar forces (a call's framing, schema keys), a prompt-lookup
+  // copy of the session's own tokens when the context repeats them, else
+  // DFly2's drafts; without any the step is a plain one.
   // At most `max_rows` tokens in all: a session sharing a pass with others
   // proposes at most its share of the pass's rows.
   DecodePlan PrepareDecode(TextRunnerState& state, std::size_t max_tokens,
@@ -867,12 +923,34 @@ private:
         base_room, (dfly_max_rows ? dfly_max_rows : max_rows) - 1);
     if (!anchor.stop && copy_room > 0) {
       plan.copy = Copy(hy4, static_cast<std::int32_t>(anchor.token), work,
-                       copy_room, &plan.proposals);
+                       copy_room, &plan.proposals, &plan.copy_from_view);
+      // Forced tokens replace a copy that leaves them or is no longer.
+      auto forced = ForcedTokens(work, anchor.token, copy_room);
+      if (!forced.empty() &&
+          (plan.proposals.size() <= forced.size() ||
+           !std::ranges::equal(
+               forced, std::span(plan.proposals).first(forced.size())))) {
+        plan.proposals = std::move(forced);
+        plan.copy = {};
+        plan.copy_from_view = false;
+        plan.forced = true;
+      }
     }
-    const bool draft = allow_dfly && !anchor.stop && plan.proposals.empty() &&
-                       drafter_ && session.TapsReady() && draft_room > 0 &&
-                       !hy4.ShouldSkipDfly(dfly_adaptive_);
-    if (anchor.stop || (plan.proposals.empty() && !draft)) {
+    // DFly2 drafts on after forced tokens that leave room in its block.
+    std::uint32_t draft_count = 0;
+    if (allow_dfly && !anchor.stop && drafter_ && session.TapsReady() &&
+        draft_room > 0 && !hy4.ShouldSkipDfly(dfly_adaptive_)) {
+      const auto cap = static_cast<std::uint32_t>(
+          std::min<std::size_t>(draft_tokens_, draft_room));
+      const std::uint32_t want =
+          drafter_->HasConfidenceHead()
+              ? cap
+              : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
+      if (plan.proposals.empty() ||
+          (plan.forced && plan.proposals.size() < want))
+        draft_count = want;
+    }
+    if (anchor.stop || (plan.proposals.empty() && draft_count == 0)) {
       plan.step.stop = anchor.stop;
       if (anchor.stop) {
         plan.step.terminal_logprobs = std::move(anchor.logprobs);
@@ -888,17 +966,47 @@ private:
     work.Accept(anchor.token);
     plan.step.selections.push_back(std::move(anchor));
 
-    if (draft) {
-      const auto cap = static_cast<std::uint32_t>(
-          std::min<std::size_t>(draft_tokens_, draft_room));
-      plan.draft_count = drafter_->HasConfidenceHead()
-                             ? cap
-                             : hy4.AdaptiveDraftCount(cap, dfly_adaptive_);
-    }
+    plan.draft_count = draft_count;
     plan.tokens = {anchor_token};
+    if (plan.draft_count != 0)
+      return plan;  // DraftPlans adds the proposals
     plan.tokens.insert(plan.tokens.end(), plan.proposals.begin(),
                        plan.proposals.end());
     return plan;
+  }
+
+  // The tokens the grammar forces after `anchor`, at most `room`. Gufo splits
+  // forced text at JSON punctuation, so never into Hy4's tags, whose names
+  // hold a colon: split it as the model writes it, after the anchor, and end
+  // with its last tag, as text past it may still join a longer token.
+  std::vector<std::int32_t> ForcedTokens(const sampling::SamplerState& work,
+                                         TextRunnerToken anchor,
+                                         std::size_t room) const {
+    constexpr std::size_t kForcedPieces = 64;
+    if (!work.HasConstraint())
+      return {};
+    sampling::SamplerState next = work;
+    next.Accept(anchor);
+    const auto pieces = next.DraftGrammarTokens(kForcedPieces);
+    if (pieces.empty())
+      return {};
+    std::string text;
+    for (const auto piece : pieces)
+      text += DecodeToken(static_cast<std::int32_t>(piece));
+    const auto first = static_cast<std::int32_t>(anchor);
+    auto tokens = tokenizer_->EncodeWithSpecials(DecodeToken(first) + text);
+    if (!tokens.empty() && tokens.front() == first)
+      tokens.erase(tokens.begin());
+    else
+      tokens = tokenizer_->EncodeWithSpecials(text);
+    while (!tokens.empty() && !tokenizer_->IsSpecial(tokens.back()))
+      tokens.pop_back();
+    if (tokens.size() > room)
+      tokens.resize(room);
+    const auto stop = std::ranges::find_if(
+        tokens, [this](std::int32_t token) { return IsStopToken(token); });
+    tokens.erase(stop, tokens.end());
+    return tokens;
   }
 
   // DFly2's drafts for the plans that draft, in one drafter pass for all of
@@ -909,12 +1017,14 @@ private:
     std::vector<std::int32_t> anchors;
     std::vector<std::uint32_t> counts;
     std::vector<std::vector<std::int32_t>*> drafts;
+    std::vector<std::vector<std::int32_t>> forced;
     for (DecodePlan* plan : plans) {
       if (plan->draft_count == 0)
         continue;
       sessions.push_back(&plan->hy4->session());
       anchors.push_back(plan->tokens.front());
       counts.push_back(plan->draft_count);
+      forced.push_back(plan->proposals);
       drafts.push_back(&plan->proposals);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -923,7 +1033,7 @@ private:
       const float first_thr =
           sessions.size() <= 2 ? min_accept_first_ : min_accept_;
       if (!drafter_->DraftBatch(sessions, anchors, counts, min_accept_, drafts,
-                                &error, total_budget, first_thr))
+                                &error, total_budget, first_thr, forced))
         throw std::runtime_error("Hy4 draft failed: " + error);
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -990,16 +1100,23 @@ private:
       session.Keep(kept);
     hy4.set_position(session.Position());
     if (plan.copy.length != 0)
-      hy4.lookup().Observe(plan.copy.start, proposals.size(), kept - 1);
+      (plan.copy_from_view ? hy4.view_lookup() : hy4.lookup())
+          .Observe(plan.copy.start, proposals.size(), kept - 1);
     if (plan.draft_count != 0)
       hy4.ObserveDfly(kept - 1, dfly_adaptive_);
     if (profile_) {
       Profile& p = *profile_;
       p.rounds += 1;
-      (plan.copy.length != 0 ? p.copy_rounds : p.draft_rounds) += 1;
-      (plan.copy.length != 0 ? p.copied : p.drafted) += proposals.size();
-      (plan.copy.length != 0 ? p.copy_accepted : p.accepted) += kept - 1;
-      p.draft_s += std::chrono::duration<double>(plan.t1 - plan.t0).count();
+      if (plan.copy.length != 0) {
+        p.copy_rounds += 1;
+        p.copied += proposals.size();
+        p.copy_accepted += kept - 1;
+      } else if (plan.draft_count != 0) {
+        p.draft_rounds += 1;
+        p.drafted += proposals.size();
+        p.accepted += kept - 1;
+        p.draft_s += std::chrono::duration<double>(plan.t1 - plan.t0).count();
+      }
       p.verify_s += std::chrono::duration<double>(plan.t2 - plan.t1).count();
       if (p.rounds % 64 == 0) {
         const double draft_rounds = std::max<double>(1, p.draft_rounds);
@@ -1032,38 +1149,102 @@ private:
     return selection;
   }
 
+  // Incrementally scan the prompt prefix of `committed` for numbered-line
+  // blocks (`cat -n`, read tools) and index their stripped token sequences
+  // separated by `-1` sentinels so answers that copy them without line numbers
+  // can use prompt lookup (adapted from Gufo #2140).
+  void ExtendLineView(Hy4TextRunnerState& hy4,
+                      const std::vector<std::int32_t>& committed) const {
+    using Lookup = lookup::PromptLookup<std::int32_t>;
+    const auto request_start = hy4.lookup().Save().request_start;
+    const std::size_t end =
+        request_start == Lookup::kNoState
+            ? committed.size()
+            : std::min<std::size_t>(request_start, committed.size());
+    std::size_t& scanned = hy4.view_scanned();
+    std::int32_t& last = hy4.view_last();
+    if (scanned > committed.size() ||
+        (scanned != 0 && committed[scanned - 1] != last))
+      hy4.ClearLineView();
+    if (end <= scanned)
+      return;
+    std::string text;
+    for (std::size_t i = scanned; i < end; ++i)
+      text += DecodeToken(committed[i]);
+    const auto blocks = lookup::StripNumberedLines(text);
+    auto& view_tokens = hy4.view_tokens();
+    for (const auto& block : blocks) {
+      for (const std::int32_t token : tokenizer_->Encode(block))
+        view_tokens.push_back(token);
+      view_tokens.push_back(-1);
+    }
+    scanned = end;
+    last = committed[end - 1];
+    if (!blocks.empty())
+      hy4.view_lookup().Extend(view_tokens);
+  }
+
   // Prompt lookup (PromptLookup): up to `cap` of the session's committed
   // tokens that followed an earlier occurrence of the context ending in
-  // `anchor`, as far as every competing occurrence agrees. Greedy requests
-  // need 12 matching tokens and copy up to 15, filling a 16-token verify
-  // pass; sampled ones need 24, copy only from their prompt and at most 7,
-  // since their draws leave a long copy more often (E34). A request's first
+  // `anchor`, as far as every competing occurrence agrees. When the raw
+  // history misses, falls back to line-number-stripped prompt blocks. Greedy
+  // requests need 12 matching tokens and copy up to 15, filling a 16-token
+  // verify pass; sampled ones need 24, copy only from their prompt and at most
+  // 7, since their draws leave a long copy more often (E34). A request's first
   // step copies nothing. Returns the source, or a zero-length match.
   lookup::PromptLookup<std::int32_t>::Match Copy(
       Hy4TextRunnerState& hy4, std::int32_t anchor,
       const sampling::SamplerState& sampler, std::size_t cap,
-      std::vector<std::int32_t>* copies) const {
+      std::vector<std::int32_t>* copies, bool* from_view) const {
     using Lookup = lookup::PromptLookup<std::int32_t>;
+    *from_view = false;
     Lookup& lk = hy4.lookup();
+    Lookup& view_lk = hy4.view_lookup();
     const std::vector<std::int32_t>& committed = hy4.session().History();
-    if (!lk.Step(committed.size()))
+    const bool stepped = lk.Step(committed.size());
+    (void)view_lk.Step(committed.size());
+    if (!stepped)
       return {};
     const bool sampled = !sampler.config().can_use_unmodified_argmax();
     cap = std::min<std::size_t>(cap, sampled ? 7 : Session::kTapRows - 1);
+    const std::size_t minimum =
+        sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch;
     lk.Extend(committed, sampled);
     std::size_t agreed = 0;
-    const auto match = lk.Find(
-        committed, std::span<const std::int32_t>(&anchor, 1),
-        sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch, false, &agreed);
-    if (match.length == 0)
+    const auto match =
+        lk.Find(committed, std::span<const std::int32_t>(&anchor, 1), minimum,
+                false, &agreed);
+    if (match.length != 0) {
+      while (copies->size() < std::min(cap, agreed)) {
+        const std::int32_t token = committed[match.start + copies->size()];
+        copies->push_back(token);
+        if (IsStopToken(token))
+          break;
+      }
+      return copies->empty() ? Lookup::Match{} : match;
+    }
+    ExtendLineView(hy4, committed);
+    const auto& view_tokens = hy4.view_tokens();
+    if (view_tokens.empty())
+      return {};
+    agreed = 0;
+    const auto view_match = view_lk.FindIn(
+        view_tokens, committed, std::span<const std::int32_t>(&anchor, 1),
+        minimum, false, &agreed);
+    if (view_match.length == 0)
       return {};
     while (copies->size() < std::min(cap, agreed)) {
-      const std::int32_t token = committed[match.start + copies->size()];
+      const std::int32_t token = view_tokens[view_match.start + copies->size()];
+      if (token < 0)
+        break;
       copies->push_back(token);
       if (IsStopToken(token))
         break;
     }
-    return copies->empty() ? Lookup::Match{} : match;
+    if (copies->empty())
+      return {};
+    *from_view = true;
+    return view_match;
   }
 
   // Device-side sampling without downloading logits: handles deferred draws,
@@ -1107,7 +1288,14 @@ private:
     const bool plain = cfg.temperature > 0.0f && cfg.top_k == 0 &&
                        cfg.top_p == 1.0f && cfg.min_p <= 0.0f &&
                        !cfg.penalties_enabled();
-    if (!plain)
+    const bool screened_top_k = cfg.temperature > 0.0f && cfg.top_k > 0 &&
+                                cfg.top_k <= 256 && cfg.min_keep <= 256 &&
+                                !cfg.penalties_enabled();
+    const bool screened_min_p = cfg.temperature > 0.0f && cfg.top_k == 0 &&
+                                cfg.min_p > 0.0f && cfg.min_p < 1.0f &&
+                                cfg.top_p >= 1.0f && cfg.min_keep <= 1 &&
+                                !cfg.penalties_enabled();
+    if (!plain && !screened_top_k && !screened_min_p)
       return false;
     std::shared_ptr<const sampling::TokenBitmask> mask;
     if (sampler.NeedsConstraintMask()) {
@@ -1119,10 +1307,13 @@ private:
     const std::uint32_t* words = mask ? mask->words.data() : nullptr;
     const std::uint32_t nwords =
         mask ? static_cast<std::uint32_t>(mask->words.size()) : 0;
-    const bool ok = row ? session.DeviceSample(*row, words, nwords,
-                                               cfg.temperature, u, out_token)
-                        : session.DeviceSampleLast(
-                              words, nwords, cfg.temperature, u, out_token);
+    const bool ok =
+        row ? session.DeviceSample(*row, words, nwords, cfg.temperature, u,
+                                   out_token, cfg.top_k, cfg.top_p, cfg.min_p,
+                                   cfg.min_keep)
+            : session.DeviceSampleLast(words, nwords, cfg.temperature, u,
+                                       out_token, cfg.top_k, cfg.top_p,
+                                       cfg.min_p, cfg.min_keep);
     if (ok)
       return true;
     sampler.RestoreDrawState(saved);

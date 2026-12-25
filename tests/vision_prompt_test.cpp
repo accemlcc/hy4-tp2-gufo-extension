@@ -2,7 +2,7 @@
 // Python's half-to-even rounding, the floor branch above max_pixels and the
 // ceil branch below min_pixels; the image span row layout; and the prepared
 // image cache: matched on exact bytes and detail, bounded, least recently
-// used out.
+// used out. Image prompts moved to another tokenization of their text.
 #include "vision_prompt.hpp"
 
 #include <algorithm>
@@ -146,6 +146,113 @@ void TestImageCache() {
   Expect(threw, "unreadable bytes throw");
 }
 
+constexpr std::int32_t kImageStart = 1000, kPad = 1001, kImageEnd = 1002;
+
+struct TestImage {
+  std::shared_ptr<const hy4::PreparedImage> image;
+  std::size_t first;
+};
+
+// What PrepareImagePrompt gives for `tokens` with these images: Realign with
+// nothing rewritten hashes them where they are.
+hy4::ImagePrompt Fresh(const std::vector<std::int32_t>& tokens,
+                       const std::vector<TestImage>& images) {
+  hy4::ImagePrompt prompt;
+  prompt.tokens = tokens;
+  prompt.encoder_identity = "encoder";
+  for (const auto& [image, first] : images) {
+    prompt.images.push_back(
+        {image,
+         {static_cast<std::uint32_t>(first), image->pixels.height / 32,
+          image->pixels.width / 32},
+         {}});
+  }
+  auto hashed =
+      hy4::Realign(prompt, tokens, tokens.size(), tokens.size(), tokens.size());
+  if (!hashed)
+    throw std::logic_error("bad test prompt");
+  return *hashed;
+}
+
+bool Same(const hy4::ImagePrompt& a, const hy4::ImagePrompt& b) {
+  if (a.tokens != b.tokens || a.cache_identity != b.cache_identity ||
+      a.encoder_identity != b.encoder_identity ||
+      a.images.size() != b.images.size())
+    return false;
+  for (std::size_t i = 0; i < a.images.size(); ++i) {
+    const auto &x = a.images[i], &y = b.images[i];
+    if (x.image != y.image || x.span.first != y.span.first ||
+        x.span.height != y.span.height || x.span.width != y.span.width ||
+        x.prefix_identity != y.prefix_identity)
+      return false;
+  }
+  return true;
+}
+
+// The cache rewrites a replayed answer to the tokens the model generated, here
+// 22 to 20 21, and the images move with it: Realign gives what a new prompt
+// with the rewritten tokens would hold.
+void TestRealign() {
+  using Tokens = std::vector<std::int32_t>;
+  const auto small = hy4::PrepareAndHash(*Png(96, 64, 1), false);
+  const auto wide = hy4::PrepareAndHash(*Png(160, 64, 2), false);
+  const auto rows = [](const auto& image) {
+    return std::size_t{image->pixels.height / 32} *
+           (image->pixels.width / 32 + 1);
+  };
+  const auto join = [](std::initializer_list<Tokens> parts) {
+    Tokens out;
+    for (const auto& part : parts)
+      out.insert(out.end(), part.begin(), part.end());
+    return out;
+  };
+  const auto pads = [&](const auto& image) {
+    Tokens out{kImageStart};
+    out.insert(out.end(), rows(image), kPad);
+    out.push_back(kImageEnd);
+    return out;
+  };
+
+  // A conversation's first image, after the answer.
+  const auto later = Fresh(join({{1, 22, 50}, pads(small), {7}}), {{small, 4}});
+  const auto later_tokens = join({{1, 20, 21, 50}, pads(small), {7}});
+  const auto moved = hy4::Realign(later, later_tokens, 1, 3, 4);
+  Expect(moved && Same(*moved, Fresh(later_tokens, {{small, 5}})),
+         "image after the rewritten answer");
+  Expect(moved && moved->cache_identity != later.cache_identity,
+         "a moved image has another identity");
+
+  // One image the frontier ran inside the rewritten tokens, one before them
+  // and one after.
+  const auto n = rows(small), w = rows(wide);
+  const auto all = Fresh(
+      join({{1}, pads(wide), {22}, pads(small), {23, 50}, pads(wide), {7}}),
+      {{wide, 2}, {small, w + 5}, {wide, w + n + 9}});
+  const std::size_t common = w + 3, seam = w + n + 8;
+  const auto frontier =
+      join({{1}, pads(wide), {20, 21}, pads(small), {23, 50}});
+  const auto all_tokens = join({frontier, pads(wide), {7}});
+  const auto inside =
+      hy4::Realign(all, all_tokens, common, seam, frontier.size());
+  Expect(inside && Same(*inside,
+                        Fresh(all_tokens,
+                              {{wide, 2}, {small, w + 6}, {wide, w + n + 10}})),
+         "images before, inside and after the rewritten answer");
+  Expect(inside &&
+             inside->images[0].prefix_identity == all.images[0].prefix_identity,
+         "an image before the rewrite keeps its identity");
+
+  // Refused: an image straddling either edge, and a rewrite that lost rows.
+  Expect(!hy4::Realign(all, all_tokens, common + 5, seam, frontier.size()),
+         "image straddling common");
+  Expect(!hy4::Realign(all, all_tokens, common, seam - 5, frontier.size()),
+         "image straddling seam");
+  auto lost = all_tokens;
+  lost.erase(lost.begin() + static_cast<std::ptrdiff_t>(w + 8));
+  Expect(!hy4::Realign(all, lost, common, seam, frontier.size() - 1),
+         "image rows not found");
+}
+
 }  // namespace
 
 int main() {
@@ -174,6 +281,7 @@ int main() {
   Expect(span.Rows() == 4160 && span.End() == 4170, "image span rows");
 
   TestImageCache();
+  TestRealign();
 
   if (g_failures) {
     std::fprintf(stderr, "%d failures\n", g_failures);

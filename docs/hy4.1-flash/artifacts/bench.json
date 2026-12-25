@@ -1,0 +1,212 @@
+{
+  "schema": "gufo-model-bench/1",
+  "category": "llm",
+  "model": {
+    "id": "hy4.1-flash",
+    "docs": "hy4.1-flash",
+    "label": "Hy4.1 Flash Q4_K_M"
+  },
+  "files": {
+    "gguf": "first shard of the AngelSlim Hy4.1-flash Q4_K_M GGUF, the FP8 Engram shard beside it",
+    "draft": "Tencent's DFly2.1 drafter directory (model-00132-of-00132.safetensors)",
+    "mmproj": "mmproj-Hy4.1-flash-BF16.gguf (Xylolabs)"
+  },
+  "variants": {
+    "default": {
+      "label": "Q4_K_M",
+      "requires": [
+        "gguf",
+        "draft",
+        "mmproj"
+      ]
+    }
+  },
+  "sampling": {
+    "temperature": 0,
+    "seed": 1
+  },
+  "speculative": {
+    "mode": "dfly",
+    "label": "DFly2.1",
+    "gufo_args": [
+      "--dfly-model",
+      "{draft}"
+    ]
+  },
+  "tables": {
+    "single-ar": {
+      "title": "Single user, autoregressive",
+      "per_variant": false,
+      "prompt_tokens": 2048,
+      "output_tokens": 128,
+      "depths": [
+        4096,
+        8192,
+        16384,
+        32768
+      ],
+      "context": 40960,
+      "depth_tolerance": 0.005,
+      "prefix": {
+        "generator": "synthetic-paragraphs",
+        "seed": 1
+      },
+      "repetitions": 1,
+      "metric": "tok/s",
+      "better": "higher"
+    },
+    "single-drafter": {
+      "title": "Single user, DFly2.1",
+      "speculative": true,
+      "per_variant": false,
+      "prompt_tokens": 2048,
+      "output_tokens": 128,
+      "depths": [
+        4096,
+        8192,
+        16384,
+        32768
+      ],
+      "context": 40960,
+      "depth_tolerance": 0.005,
+      "prefix": {
+        "generator": "synthetic-paragraphs",
+        "seed": 1
+      },
+      "repetitions": 1,
+      "metric": "tok/s",
+      "better": "higher",
+      "workloads": {
+        "single-drafter": {
+          "label": "mixed",
+          "workload": "prose"
+        },
+        "single-drafter-repetition": {
+          "label": "repetitive",
+          "workload": "copy"
+        }
+      }
+    },
+    "multi-ar": {
+      "title": "Multiple users, autoregressive",
+      "modes": [
+        "ar"
+      ],
+      "corpus_layout": "homogeneous",
+      "workload": "prose",
+      "per_variant": false,
+      "concurrency": [
+        1,
+        2,
+        4,
+        6,
+        8
+      ],
+      "context": 4096,
+      "output_tokens": 128,
+      "cache_prompt": true,
+      "warmup": 1,
+      "repetitions": 1,
+      "metric": "tok/s",
+      "better": "higher",
+      "prompt_tokens": 2048,
+      "prefill_first": true
+    },
+    "multi-drafter": {
+      "title": "Multiple users, DFly2.1",
+      "modes": [
+        "dfly"
+      ],
+      "per_variant": false,
+      "concurrency": [
+        1,
+        2,
+        4,
+        6,
+        8
+      ],
+      "context": 4096,
+      "output_tokens": 128,
+      "cache_prompt": true,
+      "warmup": 1,
+      "repetitions": 1,
+      "metric": "tok/s",
+      "better": "higher",
+      "prompt_tokens": 2048,
+      "prefill_first": true,
+      "workloads": {
+        "multi-mixed": {
+          "label": "mixed",
+          "corpus_layout": "homogeneous",
+          "workload": "prose"
+        },
+        "multi-repetition": {
+          "label": "repetitive",
+          "corpus_layout": "homogeneous",
+          "workload": "repetition"
+        }
+      }
+    },
+    "loading": {
+      "title": "Loading time",
+      "per_variant": false,
+      "context": 262144,
+      "sessions": 1,
+      "repetitions": 1,
+      "metric": "seconds",
+      "better": "lower",
+      "rows": "variants"
+    },
+    "memory": {
+      "title": "Memory occupation",
+      "per_variant": false,
+      "context": 40960,
+      "workloads": [
+        {
+          "id": "pp2048 + tg128",
+          "depth": 0,
+          "prompt_tokens": 2048,
+          "output_tokens": 128
+        },
+        {
+          "id": "16K prefix, pp4096 + tg128",
+          "depth": 16384,
+          "prompt_tokens": 4096,
+          "output_tokens": 128
+        }
+      ],
+      "metric": "GiB",
+      "better": "lower",
+      "mode": "ar"
+    }
+  },
+  "gufo": {
+    "serve": [],
+    "llm": [
+      "--think",
+      "off",
+      "--max-pending-per-client",
+      "8"
+    ],
+    "readiness": "/ready"
+  },
+  "reference": {
+    "name": "llama.cpp",
+    "server": "llama-server",
+    "args": [
+      "-ngl",
+      "999",
+      "-fa",
+      "on",
+      "--cache-reuse",
+      "0",
+      "--jinja",
+      "--reasoning",
+      "off",
+      "--cache-ram",
+      "0"
+    ],
+    "endpoint_profile": "openai",
+    "readiness": "/health"
+  }
+}

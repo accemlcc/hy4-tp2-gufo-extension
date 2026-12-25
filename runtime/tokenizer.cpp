@@ -1,7 +1,5 @@
-// Byte-level BPE for Hy4 Flash. The pretokenizer split and the BPE merge loop
-// are ported from DeepSeek V4.1 Flash's runtime/tokenizer.cpp; Hy4 declares
-// the same pretokenizer regexes (llama.cpp groups hy_v4 with deepseek3-llm
-// and joyai-llm).
+// Byte-level BPE for Hy4 Flash. The BPE merge loop is ported from DeepSeek V4.1
+// Flash's runtime/tokenizer.cpp; the split before it is runtime/pretokenizer.
 
 #include "runtime/tokenizer.hpp"
 
@@ -15,6 +13,8 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+
+#include "runtime/pretokenizer.hpp"
 
 namespace gufo::models::hy4_flash {
 
@@ -181,32 +181,6 @@ std::uint32_t Decode1(std::string_view s, std::size_t* pos) {
   for (std::size_t i = 1; i < n; ++i) cp = (cp << 6) | (static_cast<std::uint8_t>(s[*pos + i]) & 0x3f);
   *pos += n;
   return cp;
-}
-
-bool Alpha(std::uint8_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-bool Digit(std::uint8_t c) { return c >= '0' && c <= '9'; }
-bool Space(std::uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
-bool Newline(std::uint8_t c) { return c == '\n' || c == '\r'; }
-bool Punct(std::uint8_t c) {
-  return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~');
-}
-
-// Non-ASCII bytes count as letters, as in DS4.1's port; CJK and kana runs are
-// split off before the letter rule.
-bool LetterAt(std::string_view s, std::size_t pos) {
-  const std::uint8_t c = static_cast<std::uint8_t>(s[pos]);
-  return c < 128 ? Alpha(c) : true;
-}
-
-std::size_t ConsumeLetters(std::string_view s, std::size_t pos) {
-  while (pos < s.size() && LetterAt(s, pos)) pos = NextChar(s, pos);
-  return pos;
-}
-
-bool CjkAt(std::string_view s, std::size_t pos) {
-  if (static_cast<std::uint8_t>(s[pos]) < 128) return false;
-  const std::uint32_t cp = Decode1(s, &pos);
-  return (cp >= 0x4e00 && cp <= 0x9fa5) || (cp >= 0x3040 && cp <= 0x309f) || (cp >= 0x30a0 && cp <= 0x30ff);
 }
 
 }  // namespace
@@ -543,54 +517,8 @@ void Tokenizer::EmitPiece(std::string_view piece, std::vector<std::int32_t>* out
 }
 
 void Tokenizer::EncodePlain(std::string_view text, std::vector<std::int32_t>* out) const {
-  const std::size_t len = text.size();
-  std::size_t pos = 0;
   std::unordered_map<std::string_view, std::vector<std::int32_t>> memo;
-  while (pos < len) {
-    const std::size_t start = pos;
-    const std::uint8_t c = static_cast<std::uint8_t>(text[pos]);
-    if (Digit(c)) {
-      int digits = 0;
-      while (pos < len && Digit(static_cast<std::uint8_t>(text[pos])) && digits < 3) {
-        ++pos;
-        ++digits;
-      }
-    } else if (CjkAt(text, pos)) {
-      do {
-        pos = NextChar(text, pos);
-      } while (pos < len && CjkAt(text, pos));
-    } else if (Punct(c) && pos + 1 < len && Alpha(static_cast<std::uint8_t>(text[pos + 1]))) {
-      ++pos;
-      while (pos < len && Alpha(static_cast<std::uint8_t>(text[pos]))) ++pos;
-    } else if (LetterAt(text, pos)) {
-      pos = ConsumeLetters(text, pos);
-    } else if (!Newline(c) && !Punct(c) && pos + 1 < len && LetterAt(text, pos + 1)) {
-      pos = ConsumeLetters(text, pos + 1);
-    } else if (c == ' ' && pos + 1 < len && Punct(static_cast<std::uint8_t>(text[pos + 1]))) {
-      ++pos;
-      while (pos < len && Punct(static_cast<std::uint8_t>(text[pos]))) ++pos;
-      while (pos < len && Newline(static_cast<std::uint8_t>(text[pos]))) ++pos;
-    } else if (Punct(c)) {
-      while (pos < len && Punct(static_cast<std::uint8_t>(text[pos]))) ++pos;
-      while (pos < len && Newline(static_cast<std::uint8_t>(text[pos]))) ++pos;
-    } else if (Space(c)) {
-      std::size_t p = pos;
-      std::size_t last_newline_end = 0;
-      while (p < len && Space(static_cast<std::uint8_t>(text[p]))) {
-        if (Newline(static_cast<std::uint8_t>(text[p++]))) last_newline_end = p;
-      }
-      if (last_newline_end) {
-        pos = last_newline_end;
-      } else if (p < len && p > pos + 1 && (LetterAt(text, p) || Punct(static_cast<std::uint8_t>(text[p])))) {
-        pos = p - 1;  // one space joins the following word or punctuation
-      } else {
-        pos = p;
-      }
-    } else {
-      pos = NextChar(text, pos);
-    }
-    if (pos == start) pos = NextChar(text, pos);
-    const std::string_view piece = text.substr(start, pos - start);
+  for (const std::string_view piece : PreTokenize(text)) {
     const bool memoize = piece.size() > 1 && piece.size() <= 64;
     if (memoize) {
       const auto found = memo.find(piece);
